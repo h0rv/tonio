@@ -221,27 +221,72 @@ impl SemaphoreCtx {
     }
 }
 
+enum SendMode {
+    Nowait,
+    Retry,
+    // Generator send() yields only once, so it needs an acknowledgement on dequeue.
+    Legacy,
+}
+
+enum SendError {
+    Closed,
+    Full,
+}
+
+impl From<SendError> for PyErr {
+    fn from(error: SendError) -> Self {
+        match error {
+            SendError::Closed => pyo3::exceptions::PyBrokenPipeError::new_err("channel closed"),
+            SendError::Full => crate::errors::WouldBlock::new_err("channel full"),
+        }
+    }
+}
+
+type ReceiveResult = (Option<Py<Event>>, bool, Option<Py<PyAny>>);
+
 enum ChannelPullResult {
     Message(Py<PyAny>),
-    Empty,
+    Empty(Option<Py<Event>>),
     Closed,
 }
 
+#[derive(Default)]
 struct ChannelState {
     queue: VecDeque<(Py<PyAny>, Option<Py<Event>>)>,
-    waiters: VecDeque<Py<Event>>,
+    closed: bool,
+    readable: Option<Py<Event>>,
+    writable: Option<Py<Event>>,
+}
+
+// Share one notification per blocked direction. A wakeup never reserves a message or slot.
+fn subscribe(py: Python, slot: &mut Option<Py<Event>>) -> Py<Event> {
+    slot.get_or_insert_with(|| Py::new(py, Event::new()).unwrap())
+        .clone_ref(py)
+}
+
+fn notify(py: Python, event: Option<Py<Event>>) {
+    if let Some(event) = event {
+        event.get().set(py);
+    }
 }
 
 struct Channel {
     size: usize,
-    len: atomic::AtomicUsize,
     state: Mutex<ChannelState>,
     tx: atomic::AtomicUsize,
     rx: atomic::AtomicUsize,
-    closed: atomic::AtomicBool,
 }
 
 impl Channel {
+    fn new(size: usize) -> Self {
+        Self {
+            size,
+            state: Mutex::default(),
+            tx: 0.into(),
+            rx: 0.into(),
+        }
+    }
+
     #[inline(always)]
     fn tx_add(&self) {
         self.tx.fetch_add(1, atomic::Ordering::Relaxed);
@@ -267,211 +312,89 @@ impl Channel {
     }
 
     fn close(&self, py: Python) {
-        if self
-            .closed
-            .compare_exchange(false, true, atomic::Ordering::Release, atomic::Ordering::Relaxed)
-            .is_ok()
-        {
-            let mut waiters = {
-                let mut state = self.state.lock().unwrap();
-                std::mem::take(&mut state.waiters)
-            };
-            for event in waiters.drain(..) {
-                event.get().set(py);
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        let readable = state.readable.take();
+        let writable = state.writable.take();
+        drop(state);
+        notify(py, readable);
+        notify(py, writable);
+    }
+
+    fn readable(&self, py: Python) -> Option<Py<Event>> {
+        let mut state = self.state.lock().unwrap();
+        (!state.closed && state.queue.is_empty()).then(|| subscribe(py, &mut state.readable))
+    }
+
+    fn writable(&self, py: Python) -> Option<Py<Event>> {
+        let mut state = self.state.lock().unwrap();
+        (!state.closed && state.queue.len() >= self.size).then(|| subscribe(py, &mut state.writable))
+    }
+
+    #[inline]
+    fn push(&self, py: Python, message: Py<PyAny>, mode: SendMode) -> Result<Option<Py<Event>>, SendError> {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return Err(SendError::Closed);
+        }
+        let mut ack = None;
+        if state.queue.len() >= self.size {
+            match mode {
+                SendMode::Nowait => return Err(SendError::Full),
+                SendMode::Retry => return Ok(Some(subscribe(py, &mut state.writable))),
+                SendMode::Legacy => ack = Some(Py::new(py, Event::new()).unwrap()),
             }
         }
+        state
+            .queue
+            .push_back((message, ack.as_ref().map(|event| event.clone_ref(py))));
+        let readable = state.readable.take();
+        drop(state);
+        notify(py, readable);
+        Ok(ack)
     }
 
     #[inline]
-    fn push(&self, py: Python, message: Py<PyAny>) -> Option<Py<Event>> {
-        let len = self.len.fetch_add(1, atomic::Ordering::Relaxed);
-        let want_pull = (len >= self.size).then(|| Py::new(py, Event::new()).unwrap());
-        let want_push = {
-            let mut state = self.state.lock().unwrap();
-            state
-                .queue
-                .push_back((message, want_pull.as_ref().map(|event| event.clone_ref(py))));
-            state.waiters.pop_front()
-        };
-        if let Some(event) = want_push {
-            event.get().set(py);
-        }
-        want_pull
-    }
-
-    #[inline]
-    fn push_noev(&self, py: Python, message: Py<PyAny>) -> bool {
-        if self
-            .len
-            .try_update(atomic::Ordering::Relaxed, atomic::Ordering::Relaxed, |len| {
-                (len < self.size).then_some(len + 1)
-            })
-            .is_err()
-        {
-            return false;
-        }
-        let want_push = {
-            let mut state = self.state.lock().unwrap();
-            state.queue.push_back((message, None));
-            state.waiters.pop_front()
-        };
-        if let Some(event) = want_push {
-            event.get().set(py);
-        }
-        true
-    }
-
-    #[inline]
-    fn pull(&self, py: Python) -> (Option<Py<Event>>, Option<Py<PyAny>>) {
-        macro_rules! try_pull {
-            ($state:ident) => {
-                if let Some((message, want_pull)) = $state.queue.pop_front() {
-                    drop($state);
-                    self.len.fetch_sub(1, atomic::Ordering::Relaxed);
-                    if let Some(event) = want_pull {
-                        event.get().set(py);
-                    }
-                    return (None, Some(message));
-                }
-                if self.closed.load(atomic::Ordering::Acquire) {
-                    return (None, None);
-                }
-            };
-        }
-
-        {
-            //: fast path
-            let mut state = self.state.lock().unwrap();
-            try_pull!(state);
-        }
-
-        let want_push = Py::new(py, Event::new()).unwrap();
-        {
-            let mut state = self.state.lock().unwrap();
-            try_pull!(state);
-            state.waiters.push_back(want_push.clone_ref(py));
-        }
-        (Some(want_push), None)
-    }
-
-    fn pull_noev(&self, py: Python) -> ChannelPullResult {
+    fn pull(&self, py: Python, wait: bool) -> ChannelPullResult {
         let mut state = self.state.lock().unwrap();
-        if let Some((message, want_pull)) = state.queue.pop_front() {
+        if let Some((message, ack)) = state.queue.pop_front() {
+            let writable = if state.queue.len() < self.size {
+                state.writable.take()
+            } else {
+                None
+            };
             drop(state);
-            self.len.fetch_sub(1, atomic::Ordering::Relaxed);
-            if let Some(event) = want_pull {
-                event.get().set(py);
-            }
+            notify(py, writable);
+            notify(py, ack);
             return ChannelPullResult::Message(message);
         }
-        if self.closed.load(atomic::Ordering::Acquire) {
+        if state.closed {
             return ChannelPullResult::Closed;
         }
-        ChannelPullResult::Empty
-    }
-}
-
-struct UnboundedChannelState {
-    queue: VecDeque<Py<PyAny>>,
-    waiters: VecDeque<Py<Event>>,
-}
-
-struct UnboundedChannel {
-    state: Mutex<UnboundedChannelState>,
-    tx: atomic::AtomicUsize,
-    rx: atomic::AtomicUsize,
-    closed: atomic::AtomicBool,
-}
-
-impl UnboundedChannel {
-    #[inline(always)]
-    fn tx_add(&self) {
-        self.tx.fetch_add(1, atomic::Ordering::Relaxed);
+        ChannelPullResult::Empty(wait.then(|| subscribe(py, &mut state.readable)))
     }
 
-    #[inline(always)]
-    fn rx_add(&self) {
-        self.rx.fetch_add(1, atomic::Ordering::Relaxed);
-    }
-
-    #[inline(always)]
-    fn tx_rem(&self, py: Python) {
-        if self.tx.fetch_sub(1, atomic::Ordering::AcqRel) == 1 {
-            self.close(py);
+    fn receive(&self, py: Python) -> PyResult<ReceiveResult> {
+        match self.pull(py, true) {
+            ChannelPullResult::Message(message) => Ok((None, false, Some(message))),
+            ChannelPullResult::Empty(event) => Ok((event, true, None)),
+            ChannelPullResult::Closed => Err(pyo3::exceptions::PyBrokenPipeError::new_err("channel closed")),
         }
     }
 
-    #[inline(always)]
-    fn rx_rem(&self, py: Python) {
-        if self.rx.fetch_sub(1, atomic::Ordering::AcqRel) == 1 {
-            self.close(py);
+    fn receive_nowait(&self, py: Python) -> Py<PyAny> {
+        match self.pull(py, false) {
+            ChannelPullResult::Message(message) => message,
+            ChannelPullResult::Closed => py.get_type::<ChannelClosed>().into_any().unbind(),
+            ChannelPullResult::Empty(_) => py.get_type::<ChannelEmpty>().into_any().unbind(),
         }
     }
 
-    #[inline]
-    fn push(&self, py: Python, message: Py<PyAny>) {
-        let want_push = {
-            let mut state = self.state.lock().unwrap();
-            state.queue.push_back(message);
-            state.waiters.pop_front()
-        };
-        if let Some(event) = want_push {
-            event.get().set(py);
-        }
-    }
-
-    #[inline]
-    fn pull(&self, py: Python) -> (Option<Py<Event>>, Option<Py<PyAny>>) {
-        macro_rules! try_pull {
-            ($state:ident) => {
-                if let Some(message) = $state.queue.pop_front() {
-                    return (None, Some(message));
-                }
-                if self.closed.load(atomic::Ordering::Acquire) {
-                    return (None, None);
-                }
-            };
-        }
-
-        {
-            //: fast path
-            let mut state = self.state.lock().unwrap();
-            try_pull!(state);
-        }
-
-        let want_push = Py::new(py, Event::new()).unwrap();
-        {
-            let mut state = self.state.lock().unwrap();
-            try_pull!(state);
-            state.waiters.push_back(want_push.clone_ref(py));
-        }
-        (Some(want_push), None)
-    }
-
-    fn pull_noev(&self) -> ChannelPullResult {
-        let mut state = self.state.lock().unwrap();
-        if let Some(message) = state.queue.pop_front() {
-            return ChannelPullResult::Message(message);
-        }
-        if self.closed.load(atomic::Ordering::Acquire) {
-            return ChannelPullResult::Closed;
-        }
-        ChannelPullResult::Empty
-    }
-
-    fn close(&self, py: Python) {
-        if self
-            .closed
-            .compare_exchange(false, true, atomic::Ordering::Release, atomic::Ordering::Relaxed)
-            .is_ok()
-        {
-            let mut waiters = {
-                let mut state = self.state.lock().unwrap();
-                std::mem::take(&mut state.waiters)
-            };
-            for event in waiters.drain(..) {
-                event.get().set(py);
-            }
+    fn try_receive(&self, py: Python) -> PyResult<Py<PyAny>> {
+        match self.pull(py, false) {
+            ChannelPullResult::Message(message) => Ok(message),
+            ChannelPullResult::Closed => Err(pyo3::exceptions::PyBrokenPipeError::new_err("channel closed")),
+            ChannelPullResult::Empty(_) => Err(crate::errors::WouldBlock::new_err("channel empty")),
         }
     }
 }
@@ -486,24 +409,14 @@ impl PyChannel {
     #[new]
     fn new(size: usize) -> Self {
         Self {
-            inner: Arc::new(Channel {
-                size,
-                len: 0.into(),
-                state: Mutex::new(ChannelState {
-                    queue: VecDeque::new(),
-                    waiters: VecDeque::new(),
-                }),
-                tx: 0.into(),
-                rx: 0.into(),
-                closed: false.into(),
-            }),
+            inner: Arc::new(Channel::new(size)),
         }
     }
 }
 
 #[pyclass(frozen, module = "tonio._tonio", name = "UnboundedChannel")]
 struct PyUnboundedChannel {
-    inner: Arc<UnboundedChannel>,
+    inner: Arc<Channel>,
 }
 
 #[pymethods]
@@ -511,20 +424,12 @@ impl PyUnboundedChannel {
     #[new]
     fn new() -> Self {
         Self {
-            inner: Arc::new(UnboundedChannel {
-                state: Mutex::new(UnboundedChannelState {
-                    queue: VecDeque::new(),
-                    waiters: VecDeque::new(),
-                }),
-                tx: 0.into(),
-                rx: 0.into(),
-                closed: false.into(),
-            }),
+            inner: Arc::new(Channel::new(usize::MAX)),
         }
     }
 }
 
-#[pyclass(frozen, subclass, module = "tonio._tonio")]
+#[pyclass(frozen, subclass, generic, module = "tonio._tonio")]
 struct ChannelSender {
     channel: Arc<Channel>,
 }
@@ -556,30 +461,28 @@ impl ChannelSender {
         self.channel.close(py);
     }
 
+    fn writable(&self, py: Python) -> Option<Py<Event>> {
+        self.channel.writable(py)
+    }
+
     fn _send(&self, py: Python, message: Py<PyAny>) -> PyResult<Option<Py<Event>>> {
-        if self.channel.closed.load(atomic::Ordering::Acquire) {
-            return Err(pyo3::exceptions::PyBrokenPipeError::new_err("channel closed"));
-        }
-        Ok(self.channel.push(py, message))
+        Ok(self.channel.push(py, message, SendMode::Legacy)?)
+    }
+
+    fn _send_or_wait(&self, py: Python, message: Py<PyAny>) -> PyResult<Option<Py<Event>>> {
+        Ok(self.channel.push(py, message, SendMode::Retry)?)
     }
 
     fn send_nowait<'p>(&self, py: Python<'p>, message: Py<PyAny>) -> Option<Bound<'p, pyo3::types::PyType>> {
-        if self.channel.closed.load(atomic::Ordering::Acquire) {
-            return Some(py.get_type::<ChannelClosed>());
+        match self.channel.push(py, message, SendMode::Nowait) {
+            Ok(_) => None,
+            Err(SendError::Closed) => Some(py.get_type::<ChannelClosed>()),
+            Err(SendError::Full) => Some(py.get_type::<ChannelFull>()),
         }
-        if !self.channel.push_noev(py, message) {
-            return Some(py.get_type::<ChannelFull>());
-        }
-        None
     }
 
     fn try_send(&self, py: Python, message: Py<PyAny>) -> PyResult<()> {
-        if self.channel.closed.load(atomic::Ordering::Acquire) {
-            return Err(pyo3::exceptions::PyBrokenPipeError::new_err("channel closed"));
-        }
-        if !self.channel.push_noev(py, message) {
-            return Err(crate::errors::WouldBlock::new_err("channel full"));
-        }
+        self.channel.push(py, message, SendMode::Nowait)?;
         Ok(())
     }
 }
@@ -590,7 +493,7 @@ impl Drop for ChannelSender {
     }
 }
 
-#[pyclass(frozen, subclass, module = "tonio._tonio")]
+#[pyclass(frozen, subclass, generic, module = "tonio._tonio")]
 struct ChannelReceiver {
     channel: Arc<Channel>,
 }
@@ -618,28 +521,20 @@ impl ChannelReceiver {
 
     // TODO: clone
 
-    fn _receive(&self, py: Python) -> PyResult<(Option<Py<Event>>, bool, Option<Py<PyAny>>)> {
-        match self.channel.pull(py) {
-            (event @ Some(_), None) => Ok((event, true, None)),
-            (None, message @ Some(_)) => Ok((None, false, message)),
-            _ => Err(pyo3::exceptions::PyBrokenPipeError::new_err("channel closed")),
-        }
+    fn readable(&self, py: Python) -> Option<Py<Event>> {
+        self.channel.readable(py)
+    }
+
+    fn _receive(&self, py: Python) -> PyResult<ReceiveResult> {
+        self.channel.receive(py)
     }
 
     fn receive_nowait(&self, py: Python) -> Py<PyAny> {
-        match self.channel.pull_noev(py) {
-            ChannelPullResult::Message(message) => message,
-            ChannelPullResult::Closed => py.get_type::<ChannelClosed>().into_any().unbind(),
-            ChannelPullResult::Empty => py.get_type::<ChannelEmpty>().into_any().unbind(),
-        }
+        self.channel.receive_nowait(py)
     }
 
     fn try_receive(&self, py: Python) -> PyResult<Py<PyAny>> {
-        match self.channel.pull_noev(py) {
-            ChannelPullResult::Message(message) => Ok(message),
-            ChannelPullResult::Closed => Err(pyo3::exceptions::PyBrokenPipeError::new_err("channel closed")),
-            ChannelPullResult::Empty => Err(crate::errors::WouldBlock::new_err("channel empty")),
-        }
+        self.channel.try_receive(py)
     }
 }
 
@@ -649,9 +544,9 @@ impl Drop for ChannelReceiver {
     }
 }
 
-#[pyclass(frozen, subclass, module = "tonio._tonio")]
+#[pyclass(frozen, subclass, generic, module = "tonio._tonio")]
 struct UnboundedChannelSender {
-    channel: Arc<UnboundedChannel>,
+    channel: Arc<Channel>,
 }
 
 #[pymethods]
@@ -666,10 +561,7 @@ impl UnboundedChannelSender {
     // TODO: clone
 
     fn send(&self, py: Python, message: Py<PyAny>) -> PyResult<()> {
-        if self.channel.closed.load(atomic::Ordering::Acquire) {
-            return Err(pyo3::exceptions::PyBrokenPipeError::new_err("Channel closed"));
-        }
-        self.channel.push(py, message);
+        self.channel.push(py, message, SendMode::Nowait)?;
         Ok(())
     }
 
@@ -684,9 +576,9 @@ impl Drop for UnboundedChannelSender {
     }
 }
 
-#[pyclass(frozen, subclass, module = "tonio._tonio")]
+#[pyclass(frozen, subclass, generic, module = "tonio._tonio")]
 struct UnboundedChannelReceiver {
-    channel: Arc<UnboundedChannel>,
+    channel: Arc<Channel>,
 }
 
 #[pymethods]
@@ -712,28 +604,20 @@ impl UnboundedChannelReceiver {
 
     // TODO: clone
 
-    fn _receive(&self, py: Python) -> PyResult<(Option<Py<Event>>, bool, Option<Py<PyAny>>)> {
-        match self.channel.pull(py) {
-            (event @ Some(_), None) => Ok((event, true, None)),
-            (None, message @ Some(_)) => Ok((None, false, message)),
-            _ => Err(pyo3::exceptions::PyBrokenPipeError::new_err("channel closed")),
-        }
+    fn readable(&self, py: Python) -> Option<Py<Event>> {
+        self.channel.readable(py)
+    }
+
+    fn _receive(&self, py: Python) -> PyResult<ReceiveResult> {
+        self.channel.receive(py)
     }
 
     fn receive_nowait(&self, py: Python) -> Py<PyAny> {
-        match self.channel.pull_noev() {
-            ChannelPullResult::Message(message) => message,
-            ChannelPullResult::Closed => py.get_type::<ChannelClosed>().into_any().unbind(),
-            ChannelPullResult::Empty => py.get_type::<ChannelEmpty>().into_any().unbind(),
-        }
+        self.channel.receive_nowait(py)
     }
 
-    fn try_receive(&self) -> PyResult<Py<PyAny>> {
-        match self.channel.pull_noev() {
-            ChannelPullResult::Message(message) => Ok(message),
-            ChannelPullResult::Closed => Err(pyo3::exceptions::PyBrokenPipeError::new_err("channel closed")),
-            ChannelPullResult::Empty => Err(crate::errors::WouldBlock::new_err("channel empty")),
-        }
+    fn try_receive(&self, py: Python) -> PyResult<Py<PyAny>> {
+        self.channel.try_receive(py)
     }
 }
 

@@ -361,6 +361,14 @@ impl Waiter {
     #[staticmethod]
     #[pyo3(signature = (*events, timeout = None))]
     fn any(events: Vec<Py<Event>>, timeout: Option<usize>) -> Self {
+        // A channel can stay idle while other cases win repeatedly. Prune
+        // completed waits here as Event.wait() does for a single event.
+        for event in &events {
+            let event = event.get();
+            if event.dirty.load(atomic::Ordering::Relaxed) {
+                event.rem_stale_wakers();
+            }
+        }
         Self {
             registered: false.into(),
             aborted: Arc::new(false.into()),

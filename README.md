@@ -1,5 +1,7 @@
 # TonIO
 
+This experimental fork adds typed channel readiness, joined cancellation and worker detection for free threaded Python. It does not include a Go API. The upstream project is [gi0baro/tonio](https://github.com/gi0baro/tonio).
+
 TonIO is a multi-threaded async runtime for free-threaded Python, built in Rust on top of the [mio crate](https://github.com/tokio-rs/mio), and inspired by [tinyio](https://github.com/patrick-kidger/tinyio), [trio](https://github.com/python-trio/trio) and [tokio](https://github.com/tokio-rs/tokio).
 
 > **Warning**: TonIO is currently a work in progress. The APIs are subject to breaking changes.
@@ -340,7 +342,7 @@ async def main():
 
 TonIO provides the `block_on` method to spawn coroutines from a synchronous context. It works the same way of `spawn`, except it accepts a single coroutine and it blocks the current thread until the coroutine is completed.
 
-> **Warning:** using `block_on` from within a coroutine might produce a runtime deadlock.
+`worker_kind()` returns `'async'` on a coroutine worker, `'blocking'` on a blocking worker and `None` elsewhere. Both `block_on` variants raise `RuntimeError` on coroutine workers. A blocking worker can still call `block_on`, but avoid cycles where the awaited work needs that same saturated pool.
 
 #### Map utilities
 
@@ -486,6 +488,12 @@ async def main():
 When you `yield` on the scope, it will wait for all the spawned coroutines to end. If the scope was canceled, then all the pending coroutines will be canceled. By default, an exception in the scope context won't cancel the scope itself. If you want those exceptions to cancel the scope, you can pass `cancel_on_exc=True` to `scope`.
 
 > **Note:** as you can see, the *colored* version of `scope` doesn't require to be `await`ed, as it will *yield* when exiting the context.
+
+#### Immediate cancellation in the colored API
+
+`async with tonio.colored.scope(cancel_on_exc=True, immediate=True) as s` opts into immediate cancellation. `s.cancel()` requests cancellation at the next suspension, even during a join. The scope waits for child wrappers to finish their synchronous cleanup. It closes unstarted native coroutines. It cannot preempt arbitrary synchronous code or make async cleanup immune to terminal cancellation. Without `immediate=True`, cancellation still takes effect at exit.
+
+`scope.spawn(coro, on_error=callback)` calls a synchronous callback for a child failure other than cancellation. The callback handles the exception instead of reraising it in that worker. It can call `scope.cancel()` to stop siblings. The callback may run concurrently on several threads. `cancel_on_exc` still concerns exceptions leaving the context body.
 
 #### Select first completing task
 
@@ -905,7 +913,7 @@ async def main():
 ```
 </td></tr></table>
 
-> **Warning:** `receive` and `send` operations are not cancel-safe in bounded channels.
+In the colored API a bounded send waits for space before publishing. Cancelling a suspended send or receive does not reserve capacity or consume a message. A completed operation cannot be undone. Use a positive capacity for `colored.sync.channel.channel(n)` or call `unbounded()`. This fork rejects zero capacity in the colored API. The generator API retains the old bounded send behavior, which is not safe to cancel.
 
 ##### Unbounded channel
 
@@ -993,7 +1001,17 @@ async def main():
 ```
 </td></tr></table>
 
-> **Warning:** `receive` is not cancel-safe in unbounded channels.
+##### Selecting a receive without consuming the losing cases
+
+```python
+from tonio.colored.sync.channel import select_receive
+
+index, value = await select_receive(left_receiver, right_receiver, timeout=0.2)
+```
+
+The first ready receiver in argument order wins. Only one message is removed. The timeout is in seconds and raises built in `TimeoutError`. A closed and drained receiver raises `BrokenPipeError`. This differs from racing two separate `receive()` coroutines with `select`, where both can commit before cancellation.
+
+`receiver.readable()` and bounded `sender.writable()` return `None` if ready or closed. Otherwise they return a shared notification event. Wait for it, then check again. Do not set or clear the event yourself. Other consumers can win the race. This does not provide fairness or atomic selection of sends.
 
 ##### Non-blocking operations
 

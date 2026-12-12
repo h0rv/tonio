@@ -8,6 +8,10 @@ use std::{
 use crate::errors::CancelledError;
 use crate::events::{Event, ResultHolder};
 
+thread_local! {
+    pub(crate) static BLOCKING_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[derive(Clone, Copy)]
 #[repr(u8)]
 enum TaskState {
@@ -242,6 +246,7 @@ fn blocking_worker(
     pbudget: Arc<atomic::AtomicIsize>,
     tcount: Arc<atomic::AtomicUsize>,
 ) {
+    BLOCKING_WORKER.set(true);
     Python::attach(|py| {
         let tid = crate::py::thread_ident(py).unwrap();
 

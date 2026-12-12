@@ -73,9 +73,22 @@ fn set_runtime(_py: Python<'_>, _runtime: Py<runtime::Runtime>) -> PyResult<()> 
     Err(pyo3::exceptions::PyRuntimeError::new_err("GIL detected"))
 }
 
+/// Identify the current OS thread, not the origin of a migrating coroutine.
+#[pyfunction]
+fn worker_kind() -> Option<&'static str> {
+    if !work::LOCAL_WORKER.get().is_null() {
+        Some("async")
+    } else if blocking::BLOCKING_WORKER.get() {
+        Some("blocking")
+    } else {
+        None
+    }
+}
+
 #[pymodule(gil_used = false)]
 fn _tonio(module: &Bound<PyModule>) -> PyResult<()> {
     module.add("__version__", get_lib_version())?;
+    module.add_function(pyo3::wrap_pyfunction!(worker_kind, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(get_runtime, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(set_runtime, module)?)?;
 

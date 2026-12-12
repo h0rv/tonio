@@ -4,7 +4,7 @@ from typing import Any, Callable, Iterable, ParamSpec, TypeVar
 from ._events import Event, Waiter
 from ._scope import Scope
 from ._sync import Barrier
-from ._tonio import CancelledError, Result, get_runtime
+from ._tonio import CancelledError, Result, get_runtime, worker_kind
 from ._types import Coro
 
 
@@ -126,6 +126,8 @@ def spawn_blocking(fn: Callable[_Params, _Return], /, *args: _Params.args, **kwa
 
 
 def block_on(coro: Coro[_T]) -> _T:
+    if worker_kind() == 'async':
+        raise RuntimeError('block_on cannot block a TonIO coroutine worker; yield instead')
     ev = threading.Event()
     res = Result()
 
@@ -146,7 +148,7 @@ def block_on(coro: Coro[_T]) -> _T:
     return val
 
 
-def map(fn: Callable[[_T], _Return], /, xs: Iterable[_T]) -> Coro[list[_Return]]:
+def map(fn: Callable[[_T], Coro[_Return]], /, xs: Iterable[_T]) -> Coro[list[_Return]]:
     tasks = [fn(x) for x in xs]
     ret = yield spawn(*tasks)
     if len(tasks) == 1:
