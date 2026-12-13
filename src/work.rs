@@ -150,9 +150,24 @@ pub(crate) fn work_loop(
     Python::attach(|py| {
         let rself = runtime.get();
         let mut is_speculating = false;
+        let mut turn = 0u8;
 
         loop {
-            if let Some(handle) = find_work(&worker, &rself.work_injector, &scheduler.stealers, idx) {
+            // Waiting on a set event (including yield_now) puts the same task back
+            // on top of the local stack. Check for injected work on even turns and
+            // reserve one in eight for older local work. Keep odd turns local first
+            // so a freshly dispatched I/O event can run its continuation next.
+            turn = turn.wrapping_add(1);
+            let priority = if turn.is_multiple_of(8) && worker.len() > 1 {
+                scheduler.stealers[idx].steal().success()
+            } else if turn.is_multiple_of(2) && !rself.work_injector.is_empty() {
+                rself.work_injector.steal().success()
+            } else {
+                None
+            };
+            if let Some(handle) =
+                priority.or_else(|| find_work(&worker, &rself.work_injector, &scheduler.stealers, idx))
+            {
                 if is_speculating {
                     is_speculating = false;
                     if scheduler.speculation.fetch_sub(1, atomic::Ordering::AcqRel) == 1 {

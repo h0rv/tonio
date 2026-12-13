@@ -17,6 +17,32 @@ def test_time(run):
     assert stack[1] > stack[0]
 
 
+def test_repeated_yields_allow_shared_and_older_local_work_to_run() -> None:
+    # Use one worker so another worker cannot hide starvation by stealing.
+    runtime = tonio.Runtime(threads=1, threads_blocking=1, threads_blocking_timeout=1, context=False, signals=[])
+    done = tonio.Event()
+    order: list[str] = []
+
+    async def local() -> None:
+        order.append('local')
+
+    async def busy() -> None:
+        runtime._spawn_pyasyncgen(local())
+        for _ in range(64):
+            await tonio.yield_now()
+        order.append('finished')
+        done.set()
+
+    async def shared() -> None:
+        order.append('shared')
+        await done.wait()
+
+    # Both start in the injector. The busy task queues its peer locally.
+    runtime._spawn_pyasyncgen(busy())
+    runtime.run_until_complete(shared())
+    assert set(order[:2]) == {'local', 'shared'}
+
+
 def test_sleep(run):
     async def _run():
         start = time.monotonic()
