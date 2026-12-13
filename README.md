@@ -163,6 +163,28 @@ The `run`, `main` and `runtime` methods accept options, specifically:
 | `blocking_threadpool_size` | Maximum number of blocking threads | 128 |
 | `blocking_threadpool_idle_ttl` | Idle timeout for blocking threads (in seconds) | 30 |
 
+#### Experimental Linux socket readiness
+
+By default TonIO uses Mio, which uses epoll on Linux. Set `TONIO_IO_BACKEND` before starting the process to try a different mode. The Python API stays the same.
+
+| Value | Behavior |
+| --- | --- |
+| `mio` | Use the normal platform backend. This is the default. |
+| `auto` | Try io_uring on Linux and use Mio if the startup probe fails. |
+| `io_uring` | Require io_uring. Startup fails if the system does not support it or blocks access. |
+
+The experimental mode uses one ring per running runtime. The main thread submits batches of multishot poll requests and handles completions. Mio still watches the ring, the signal socket and the runtime's wakeups. Socket operations such as `accept`, `recv` and `send` still run on the calling worker. This mode does not submit those operations to the kernel through the ring.
+
+For raw descriptors, close the TonIO registration before closing or replacing the descriptor. Use strict mode when comparing performance. A running runtime exposes the selected mode as `runtime._io_backend` for diagnostics. A ring error after startup stops the runtime rather than switching backends with outstanding requests.
+
+#### Experimental Linux socket operations
+
+`tonio.colored.uring.Ring` is a separate experiment. It submits accepts, receives and sends to the kernel. Use `threads=1` and the default Mio backend. The worker owns this ring and the main thread watches it for completions. This API requires multishot accept and receive, registered buffer rings and synchronous cancellation. It does not fall back to ordinary sockets.
+
+Create the ring inside the async worker. Run `ring.pump()` in a scope and pass a listening socket to `ring.listen(sock)`. Keep the socket open until the ring closes. `await listener.accept()` returns a stream for one coroutine to own. `await stream.recv(size)` returns bytes, including empty bytes at EOF. `await stream.send(data)` returns a count. Retry the unsent suffix after a short send. Cancelling a pending send closes the stream because the peer might have received some bytes.
+
+Close each stream in a `finally` block. Cancel and join the pump at shutdown, then close the ring. The pump pauses accepts at 128 queued sockets per listener and closes excess accepts beyond 512. It pauses reads at 64 KiB per stream and reports an error if data already in flight would exceed 1 MiB. The 2,048 shared receive buffers hold 2 KiB each. The worker copies received data into Python bytes before returning each buffer to the kernel.
+
 ### Events
 
 The core object in TonIO is `Event`. It's basically a wrapper around an atomic boolean flag, initialised with `False`. `Event` provides the following methods:
