@@ -92,21 +92,18 @@ class _Endpoint:
             # Cached readiness can be stale. Never spin on immediate arms.
             await t.yield_now()
 
-    def _begin_read(self) -> None:
-        with self._lock:
-            if self._reading:
-                raise RuntimeError('another read or accept is in progress')
-            self._reading = True
-
-    def _end_read(self) -> None:
-        with self._lock:
-            self._reading = False
-
 
 class OwnedStream(_Endpoint):
     """An accepted connection. Cancelling send_all may leave a prefix sent."""
 
-    __slots__ = ()
+    __slots__ = ('_watched',)
+    _watched: bool
+
+    @classmethod
+    def _from_socket(cls, sock: socket.socket) -> Self:
+        stream = super()._from_socket(sock)
+        stream._watched = False
+        return stream
 
     def __enter__(self) -> Self:
         with self._lock:
@@ -118,53 +115,112 @@ class OwnedStream(_Endpoint):
     ) -> None:
         self.close()
 
-    def _take_socket(self) -> socket.socket:
-        """Move a quiescent connection out, permanently invalidating this stream."""
+    def _move_to_pool(self) -> OwnedStream:
+        """Keep the socket's lock but never reuse a reference visible to callers."""
         with self._lock:
             if self._reading or self._writing:
                 raise RuntimeError('cannot transfer a busy stream')
-            return self._release()
+            owner = object.__new__(OwnedStream)
+            owner._sock = None
+            owner._lock = self._lock
+            owner._io = None
+            owner._reading = owner._writing = False
+            owner._watched = True
+            owner._sock = self._release()
+            return owner
+
+    def recv_nowait(self, size: int) -> bytes:
+        """Read once without waiting. BlockingIOError means no data yet."""
+        if size <= 0:
+            raise ValueError('size must be positive')
+        with self._lock:
+            if self._reading:
+                raise RuntimeError('another read is in progress')
+            return self._socket().recv(size)
+
+    def send_nowait(self, data: bytes, *parts: bytes) -> int:
+        """Try one write. Return the prefix length or raise BlockingIOError."""
+        with self._lock:
+            if self._writing:
+                raise RuntimeError('another write is in progress')
+            sock = self._socket()
+            if not parts:
+                return sock.send(data)
+            if sys.platform != 'win32':
+                if len(parts) <= 15:
+                    return sock.sendmsg((data, *parts))
+                buffers = (data, *parts)
+                for start in range(0, len(buffers), 16):
+                    batch = buffers[start : start + 16]
+                    if any(batch):
+                        return sock.sendmsg(batch)
+                return 0
+            for part in (data, *parts):
+                if part:
+                    return sock.send(part)
+            return 0
 
     async def recv(self, size: int) -> bytes:
         if size <= 0:
             raise ValueError('size must be positive')
-        self._begin_read()
+        # A successful syscall never suspends. The lock alone reserves this
+        # direction until we actually need to wait outside it.
+        with self._lock:
+            if self._reading:
+                raise RuntimeError('another read is in progress')
+            try:
+                return self._socket().recv(size)
+            except BlockingIOError:
+                self._reading = True
         try:
             while True:
+                await self._wait()
                 with self._lock:
                     try:
                         return self._socket().recv(size)
                     except BlockingIOError:
                         pass
-                await self._wait()
         finally:
-            self._end_read()
+            with self._lock:
+                self._reading = False
 
     async def send_all(self, data: bytes, *parts: bytes) -> None:
         with self._lock:
-            self._socket()
+            sock = self._socket()
             if self._writing:
                 raise RuntimeError('another write is in progress')
+            if not data and not any(parts):
+                return
+            try:
+                if not parts:
+                    written = sock.send(data)
+                    if written == len(data):
+                        return
+                    if not written:
+                        raise BrokenPipeError(errno.EPIPE, 'socket send made no progress')
+                elif sys.platform != 'win32' and len(parts) == 1:
+                    written = sock.sendmsg((data, parts[0]))
+                    if written == len(data) + len(parts[0]):
+                        return
+                    if not written:
+                        raise BrokenPipeError(errno.EPIPE, 'socket send made no progress')
+                else:
+                    written = 0
+            except BlockingIOError:
+                written = None
             self._writing = True
         try:
-            if not parts:
-                if not data:
-                    return
-                with self._lock:
-                    try:
-                        written = self._socket().send(data)
-                    except BlockingIOError:
-                        written = None
-                if written == len(data):
-                    return
-                if written is None:
-                    await self._wait(writing=True)
-                elif written == 0:
-                    raise BrokenPipeError(errno.EPIPE, 'socket send made no progress')
+            if written is None:
+                await self._wait(writing=True)
+                written = 0
+            buffers: list[bytes | memoryview] = []
+            for part in (data, *parts):
+                if written >= len(part):
+                    written -= len(part)
                 else:
-                    await self._send_remaining([memoryview(data)[written:]])
-                    return
-            await self._send_remaining([part for part in (data, *parts) if part])
+                    buffers.append(memoryview(part)[written:] if written else part)
+                    written = 0
+            await self._send_remaining(buffers)
         finally:
             with self._lock:
                 self._writing = False
@@ -203,26 +259,35 @@ class OwnedListener(_Endpoint):
             return self._socket().getsockname()[1]
 
     async def accept(self) -> OwnedStream:
-        self._begin_read()
+        waiting = False
         try:
             while True:
-                try:
-                    with self._lock:
+                with self._lock:
+                    if not waiting and self._reading:
+                        raise RuntimeError('another accept is in progress')
+                    try:
                         sock, _ = self._socket().accept()
-                except BlockingIOError:
-                    await self._wait()
-                except ConnectionAbortedError:
+                        break
+                    except BlockingIOError:
+                        aborted = False
+                    except ConnectionAbortedError:
+                        aborted = True
+                    self._reading = waiting = True
+                if aborted:
                     await t.yield_now()
                 else:
-                    try:
-                        sock.setblocking(False)
-                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                    except BaseException:
-                        sock.close()
-                        raise
-                    return OwnedStream._from_socket(sock)
+                    await self._wait()
         finally:
-            self._end_read()
+            if waiting:
+                with self._lock:
+                    self._reading = False
+        try:
+            sock.setblocking(False)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except BaseException:
+            sock.close()
+            raise
+        return OwnedStream._from_socket(sock)
 
 
 async def open_owned_listeners(port: int, *, host: str) -> list[OwnedListener]:

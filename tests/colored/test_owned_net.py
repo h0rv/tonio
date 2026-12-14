@@ -175,12 +175,13 @@ def test_cancel_blocked_send_then_close(run: Run) -> None:
     run(main())
 
 
-def test_vectored_send_resumes_inside_parts_under_backpressure(run: Run) -> None:
+@pytest.mark.parametrize('two_parts', [True, False])
+def test_vectored_send_resumes_inside_parts_under_backpressure(run: Run, two_parts: bool) -> None:
     async def main() -> None:
         async with _listen() as listener, _connect(listener) as (client, server):
             # Keep the reader idle until the writer has filled the loopback buffers.
             body = bytes(range(256)) * 32768
-            parts = (b'header:', body, b'', b':middle:', body[::-1], b':end')
+            parts = (b'header:', body) if two_parts else (b'header:', body, b'', b':middle:', body[::-1], b':end')
             finished = tonio.Event()
             errors: list[OSError] = []
 
@@ -202,6 +203,50 @@ def test_vectored_send_resumes_inside_parts_under_backpressure(run: Run) -> None
                 raise errors[0]
             assert finished.is_set()
             assert received == b''.join(parts)
+
+    run(main())
+
+
+def test_nowait_checks_ownership_and_empty_prefix(run: Run) -> None:
+    async def main() -> None:
+        async with _listen() as listener, _connect(listener) as (client, stream):
+            with pytest.raises(BlockingIOError):
+                stream.recv_nowait(1)
+            with pytest.raises(ValueError):
+                stream.recv_nowait(0)
+            assert stream.send_nowait(b'', *([b''] * 16), b'hello') == 5
+            await stream.send_all(b'!', b'!')
+            stream.close()
+            assert await _read_to_eof(client) == b'hello!!'
+            with pytest.raises(OSError):
+                stream.send_nowait(b'late')
+
+    run(main())
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux epoll')
+def test_move_between_pools_preserves_one_owner(run: Run) -> None:
+    from tonio.colored.net.idle import IdlePool
+
+    async def main() -> None:
+        async with _listen() as listener, _connect(listener) as (client, stream):
+            with IdlePool(1) as left, IdlePool(1) as right:
+                stale: list[OwnedStream] = []
+                for pool in (left, right, left, right):
+                    await client.send_all(b'x')
+                    assert pool.try_park(stream)
+                    stale.append(stream)
+                    (stream,) = await pool.ready(1)
+                    for old in stale:
+                        old.close()
+                        with pytest.raises(OSError):
+                            old.recv_nowait(1)
+                        with pytest.raises(OSError):
+                            old.send_nowait(b'late')
+                    assert stream.recv_nowait(1) == b'x'
+            with stream:
+                await stream.send_all(b'live')
+            assert await _read_to_eof(client) == b'live'
 
     run(main())
 
@@ -229,6 +274,8 @@ def test_busy_transfer_and_close_during_read(run: Run) -> None:
                     try:
                         with pytest.raises(RuntimeError, match='busy'):
                             pool.try_park(stream)
+                        with pytest.raises(RuntimeError, match='another read'):
+                            stream.recv_nowait(1)
                         with pytest.raises(RuntimeError, match='another read'):
                             await stream.recv(1)
                     finally:

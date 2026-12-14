@@ -1,7 +1,6 @@
 """Linux one-shot readiness for idle, exclusively owned TCP streams."""
 
 import select
-from socket import socket
 from threading import Lock
 from typing import Never, Self
 
@@ -26,7 +25,7 @@ class IdlePool:
         self._capacity = capacity
         self._lock = Lock()
         self._waiting = False
-        self._parked: dict[int, socket] = {}
+        self._parked: dict[int, OwnedStream] = {}
         self._poll = select.epoll()
         try:
             self._io = register(self._poll.fileno())
@@ -57,18 +56,21 @@ class IdlePool:
             self._check_open()
             if len(self._parked) >= self._capacity:
                 return False
-            sock = stream._take_socket()
-            fd = sock.fileno()
+            owner = stream._move_to_pool()
             try:
-                # A prior delivery disabled this watch. MOD rearms it and
-                # checks readiness again, including data arriving while active.
-                try:
-                    self._poll.modify(fd, _READ)
-                except FileNotFoundError:
+                # Only this pool can access the new owner until collection.
+                fd = owner._socket().fileno()
+                if stream._watched:
+                    try:
+                        self._poll.modify(fd, _READ)
+                    except FileNotFoundError:
+                        # A stream can move between pools.
+                        self._poll.register(fd, _READ)
+                else:
                     self._poll.register(fd, _READ)
-                self._parked[fd] = sock
+                self._parked[fd] = owner
             except BaseException:
-                sock.close()
+                owner.close()
                 raise
             return True
 
@@ -81,14 +83,14 @@ class IdlePool:
         batch: list[OwnedStream] = []
         try:
             for fd, _ in events:
-                batch.append(OwnedStream._from_socket(self._parked.pop(fd)))
+                batch.append(self._parked.pop(fd))
         except BaseException:
             # The kernel already disabled every watch in this batch.
             for stream in batch:
                 stream.close()
             for fd, _ in events:
-                if (sock := self._parked.pop(fd, None)) is not None:
-                    sock.close()
+                if (pending := self._parked.pop(fd, None)) is not None:
+                    pending.close()
             raise
         return batch
 
@@ -100,17 +102,24 @@ class IdlePool:
             self._check_open()
             if self._waiting:
                 raise RuntimeError('another task is already collecting streams')
+            # Consume before polling. A new edge after the poll is either
+            # cached for arm_r or delivered to its waiter. A full queue can
+            # return immediately without reserving a sleeping collector.
+            self._io.consume_r()
+            if batch := self._collect(limit):
+                return batch
+            waiter = self._io.arm_r()
             self._waiting = True
         try:
             while True:
+                if waiter is not None:
+                    await waiter
                 with self._lock:
                     self._check_open()
+                    self._io.consume_r()
                     if batch := self._collect(limit):
                         return batch
                     waiter = self._io.arm_r()
-                if waiter is not None:
-                    await waiter
-                self._io.consume_r()
         finally:
             with self._lock:
                 self._waiting = False
@@ -126,9 +135,9 @@ class IdlePool:
                 self._poll.close()
                 parked, self._parked = self._parked, {}
         error: OSError | None = None
-        for sock in parked.values():
+        for stream in parked.values():
             try:
-                sock.close()
+                stream.close()
             except OSError as exc:
                 error = exc
         if error is not None:
