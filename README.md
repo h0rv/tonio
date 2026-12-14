@@ -1,5 +1,25 @@
 # TonIO
 
+## Owned TCP streams in this fork
+
+```python
+from contextlib import closing
+from tonio.colored.net.owned import open_owned_listeners
+
+
+async def echo_once() -> None:
+    (listener,) = await open_owned_listeners(8000, host='127.0.0.1')
+    with closing(listener), await listener.accept() as stream:
+        if data := await stream.recv(8192):
+            await stream.send_all(b'echo: ', data)
+```
+
+Sockets register with the runtime only when an operation would block. One read and one write can run concurrently. A second reader or writer raises `RuntimeError`. Cancelling a write may leave a prefix on the wire. Close that connection rather than retrying the whole message.
+
+On Linux, `from tonio.colored.net.idle import IdlePool` provides an optional pool for protocols that wait for the peer to send the next message. Use `with IdlePool(capacity) as pool:` inside the runtime. A successful `pool.try_park(stream)` permanently invalidates the old stream. A full pool returns `False` and leaves ownership with you. A busy stream cannot move. If registration fails after transfer, the pool closes the socket and raises the error.
+
+One collector calls `batch = await pool.ready(limit=64)`. It owns **every** returned stream, even on cancellation while processing the batch. Close or park each one. Readiness includes EOF and errors. The pool watches sockets with Linux one shot epoll and registers the epoll object with TonIO. Closing the pool wakes the collector and closes parked sockets, never streams already handed back. No handler borrows a descriptor.
+
 This experimental fork adds typed channel readiness, joined cancellation and worker detection for free threaded Python. It does not include a Go API. The upstream project is [gi0baro/tonio](https://github.com/gi0baro/tonio).
 
 TonIO is a multi-threaded async runtime for free-threaded Python, built in Rust on top of the [mio crate](https://github.com/tokio-rs/mio), and inspired by [tinyio](https://github.com/patrick-kidger/tinyio), [trio](https://github.com/python-trio/trio) and [tokio](https://github.com/tokio-rs/tokio).
