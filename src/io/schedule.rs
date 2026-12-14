@@ -57,6 +57,11 @@ impl ScheduledIO {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_shutdown(&self) -> bool {
+        self.readiness.load(atomic::Ordering::Acquire) & SHUTDOWN != 0
+    }
+
     #[inline(always)]
     fn current_tick(&self) -> u8 {
         tick_of(self.readiness.load(atomic::Ordering::Acquire))

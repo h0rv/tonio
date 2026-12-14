@@ -1,5 +1,13 @@
 # TonIO
 
+## Experimental Linux TCP batches
+
+`tonio.colored.net.native` adds optional Linux socket operations to the existing TonIO runtime. It does not replace the scheduler or change ordinary TonIO sockets. The extension uses Rust to own accepted TCP sockets, read and write bytes, and collect idle connections through one shot epoll. Protocol handling stays in the caller.
+
+`await accept_batch(listener, limit)` accepts up to `limit` clients from an `OwnedListener`. The limit must be between 1 and 256. The caller owns every returned `TcpLease` and must close or transfer each one, including unprocessed entries on cancellation. `recv_nowait(size)` and `send_nowait(first, second)` make one attempt and can raise `BlockingIOError`. A short write returns the number of bytes sent across both buffers. Use `await recv(lease, size)` and `await send_all(lease, data)` when waiting is appropriate. A read can return fewer bytes than requested and currently returns at most 8192 bytes. Cancellation of a write can leave a prefix on the wire.
+
+Use `with NativeIdlePool(capacity) as pool:` inside one runtime run. `pool.try_park(lease)` transfers ownership only on success, permanently invalidating the old lease. It refuses a busy lease. One collector calls `await pool.ready(limit)` and owns each returned lease until closing or parking it. Pool shutdown closes parked sockets and wakes the collector. Do not carry registrations between runtime runs.
+
 ## Owned TCP streams in this fork
 
 ```python

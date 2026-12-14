@@ -172,7 +172,10 @@ impl Runtime {
     }
 
     pub(crate) fn io_register(&self, fd: RawFd, interest: Interest) -> anyhow::Result<Arc<ScheduledIO>> {
-        let registry = self.io_registry.load_full().expect("runtime is not running");
+        let registry = self
+            .io_registry
+            .load_full()
+            .ok_or_else(|| anyhow::anyhow!("runtime is not running"))?;
         let io = Arc::new(ScheduledIO::new(fd));
         let token = Arc::as_ptr(&io).expose_provenance();
         self.io_registrations.pin().insert(token, io.clone());
