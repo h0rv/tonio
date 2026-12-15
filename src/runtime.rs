@@ -571,7 +571,7 @@ impl Runtime {
         if self.ring_registry.load().is_some() {
             return "io_uring";
         }
-        "mio"
+        if cfg!(target_os = "linux") { "epoll" } else { "mio" }
     }
 
     #[getter(_clock)]
@@ -709,22 +709,22 @@ impl Runtime {
     fn _run(pyself: Py<Self>, py: Python) -> PyResult<()> {
         let rself = pyself.get();
         let poll = Poll::new()?;
-        let backend = std::env::var("TONIO_IO_BACKEND").unwrap_or_else(|_| "mio".into());
-        if !matches!(backend.as_str(), "mio" | "auto" | "io_uring") {
+        #[cfg(target_os = "linux")]
+        let ring = match std::env::var("TONIO_IO_BACKEND").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("epoll") => None,
+            Ok("io_uring") => Some(uring::Driver::new(poll.registry())?),
+            _ => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "TONIO_IO_BACKEND must be epoll or io_uring",
+                ));
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        if std::env::var_os("TONIO_IO_BACKEND").is_some() {
             return Err(pyo3::exceptions::PyValueError::new_err(
-                "TONIO_IO_BACKEND must be mio, auto or io_uring",
+                "TONIO_IO_BACKEND requires Linux",
             ));
         }
-        #[cfg(not(target_os = "linux"))]
-        if backend == "io_uring" {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err("io_uring requires Linux"));
-        }
-        #[cfg(target_os = "linux")]
-        let ring = match backend.as_str() {
-            "io_uring" => Some(uring::Driver::new(poll.registry())?),
-            "auto" => uring::Driver::new(poll.registry()).ok(),
-            _ => None,
-        };
         let waker = Waker::new(poll.registry(), Token(TOKEN_WAKER))?;
         let sig_sock = rself.init_sig_socket(py, poll.registry())?;
         let registry = poll.registry().try_clone()?;

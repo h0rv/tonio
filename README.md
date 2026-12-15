@@ -193,21 +193,15 @@ The `run`, `main` and `runtime` methods accept options, specifically:
 
 #### Experimental Linux socket readiness
 
-By default TonIO uses Mio, which uses epoll on Linux. Set `TONIO_IO_BACKEND` before starting the process to try a different mode. The Python API stays the same.
-
-| Value | Behavior |
-| --- | --- |
-| `mio` | Use the normal platform backend. This is the default. |
-| `auto` | Try io_uring on Linux and use Mio if the startup probe fails. |
-| `io_uring` | Require io_uring. Startup fails if the system does not support it or blocks access. |
+Linux defaults to `TONIO_IO_BACKEND=epoll`. Set `TONIO_IO_BACKEND=io_uring` to require multishot readiness. If the kernel blocks it or lacks support, startup fails. There is no automatic fallback. Leave the variable unset on other platforms.
 
 The experimental mode uses one ring per running runtime. The main thread submits batches of multishot poll requests and handles completions. Mio still watches the ring, the signal socket and the runtime's wakeups. Socket operations such as `accept`, `recv` and `send` still run on the calling worker. This mode does not submit those operations to the kernel through the ring.
 
-For raw descriptors, close the TonIO registration before closing or replacing the descriptor. Use strict mode when comparing performance. A running runtime exposes the selected mode as `runtime._io_backend` for diagnostics. A ring error after startup stops the runtime rather than switching backends with outstanding requests.
+For raw descriptors, close the TonIO registration before closing or replacing the descriptor. A running runtime exposes the selected mode as `runtime._io_backend` for diagnostics. A ring error after startup stops the runtime rather than switching backends with outstanding requests.
 
 #### Experimental Linux socket operations
 
-`tonio.colored.uring.Ring` is a separate experiment. It submits accepts, receives and sends to the kernel. Use `threads=1` and the default Mio backend. The worker owns this ring and the main thread watches it for completions. This API requires multishot accept and receive, registered buffer rings and synchronous cancellation. It does not fall back to ordinary sockets.
+`tonio.colored.uring.Ring` is a separate experiment. It submits accepts, receives and sends to the kernel. Use `threads=1` and the default epoll backend. The worker owns this ring and the main thread watches it for completions. This API requires multishot accept and receive, registered buffer rings and synchronous cancellation. It does not fall back to ordinary sockets.
 
 Create the ring inside the async worker. Run `ring.pump()` in a scope and pass a listening socket to `ring.listen(sock)`. Keep the socket open until the ring closes. `await listener.accept()` returns a stream for one coroutine to own. `await stream.recv(size)` returns bytes, including empty bytes at EOF. `await stream.send(data)` returns a count. Retry the unsent suffix after a short send. Cancelling a pending send closes the stream because the peer might have received some bytes.
 

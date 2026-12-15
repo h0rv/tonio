@@ -26,8 +26,8 @@ class Ring:
 
     def __init__(self) -> None:
         runtime = get_runtime()
-        if t.worker_kind() != 'async' or runtime._io_backend != 'mio' or runtime._async_workers != 1:
-            raise RuntimeError('Ring requires a single TonIO async worker with the Mio backend')
+        if t.worker_kind() != 'async' or runtime._io_backend != 'epoll' or runtime._async_workers != 1:
+            raise RuntimeError('Ring requires a single TonIO async worker with epoll')
         self._ops: dict[int, Listener | Stream] = {}
         self._listeners: list[Listener] = []
         self._streams: set[Stream] = set()

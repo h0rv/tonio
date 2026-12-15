@@ -1,4 +1,4 @@
-"""Exercise the real kernel, including fallback under a restricted container."""
+"""Exercise the real kernel, without silently switching backends."""
 
 import os
 import socket
@@ -54,27 +54,29 @@ def _child(mode: str | None) -> subprocess.CompletedProcess[str]:
 def test_default_backend() -> None:
     result = _child(None)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == 'mio'
+    assert result.stdout.strip() == ('epoll' if sys.platform == 'linux' else 'mio')
 
 
 def test_invalid_backend() -> None:
-    result = _child('mistyped')
-    assert result.returncode != 0
-    assert 'TONIO_IO_BACKEND must be' in result.stderr
+    for mode in ('auto', 'mistyped'):
+        result = _child(mode)
+        assert result.returncode != 0
+        assert 'TONIO_IO_BACKEND' in result.stderr
 
 
-def test_auto_backend() -> None:
-    result = _child('auto')
-    assert result.returncode == 0, result.stderr
-    selected = result.stdout.strip()
-    assert selected in ('mio', 'io_uring')
-    strict = _child('io_uring')
-    if selected == 'io_uring' or os.environ.get('TONIO_IO_BACKEND') == 'io_uring':
-        assert strict.returncode == 0, strict.stderr
-        assert strict.stdout.strip() == 'io_uring'
+def test_explicit_backends() -> None:
+    if sys.platform != 'linux':
+        assert 'requires Linux' in _child('io_uring').stderr
+        return
+    epoll = _child('epoll')
+    assert epoll.returncode == 0, epoll.stderr
+    assert epoll.stdout.strip() == 'epoll'
+    ring = _child('io_uring')
+    if ring.returncode and os.environ.get('TONIO_IO_BACKEND') != 'io_uring':
+        assert 'OSError:' in ring.stderr or 'PermissionError:' in ring.stderr, ring.stderr
     else:
-        assert strict.returncode != 0
-        assert 'Traceback' in strict.stderr
+        assert ring.returncode == 0, ring.stderr
+        assert ring.stdout.strip() == 'io_uring'
 
 
 if __name__ == '__main__':

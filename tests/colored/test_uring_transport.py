@@ -155,7 +155,7 @@ def test_requires_single_worker() -> None:
 def _child(workers: int) -> None:
     subprocess.run(  # noqa: S603 - one runtime per interpreter
         [sys.executable, __file__, str(workers)],
-        env={**os.environ, 'TONIO_IO_BACKEND': 'mio'},
+        env={**os.environ, 'TONIO_IO_BACKEND': 'epoll'},
         check=True,
         timeout=10,
     )
