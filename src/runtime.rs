@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+use crate::io::uring;
 use crossbeam_deque::{Injector, Worker};
 use crossbeam_utils::sync::Parker;
 #[cfg(unix)]
@@ -35,6 +37,8 @@ use crate::{
 pub struct RuntimeState {
     buf: Box<[u8]>,
     io: Poll,
+    #[cfg(target_os = "linux")]
+    ring: Option<uring::Driver>,
     sig_sock: (socket2::Socket, socket2::Socket),
 }
 
@@ -42,6 +46,8 @@ pub struct RuntimeState {
 pub struct Runtime {
     io_registrations: papaya::HashMap<usize, Arc<ScheduledIO>>,
     io_registry: arc_swap::ArcSwapOption<mio::Registry>,
+    #[cfg(target_os = "linux")]
+    ring_registry: arc_swap::ArcSwapOption<uring::Registry>,
     io_pending_release: Mutex<Vec<Arc<ScheduledIO>>>,
     io_needs_release: atomic::AtomicBool,
     #[cfg(windows)]
@@ -73,6 +79,17 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    fn dispatch_ready(&self, io: &ScheduledIO, ready: usize) {
+        io.set_readiness(ready);
+        let (reader, writer) = io.wake(ready);
+        if let Some(ev) = reader {
+            self.add_io_handle(Box::new(ev));
+        }
+        if let Some(ev) = writer {
+            self.add_io_handle(Box::new(ev));
+        }
+    }
+
     #[inline(always)]
     fn poll(
         &self,
@@ -107,6 +124,17 @@ impl Runtime {
             }
         }
 
+        #[cfg(target_os = "linux")]
+        let again = if let Some(driver) = &mut state.ring {
+            let again = driver.turn()?;
+            for (io, ready) in driver.ready.drain(..) {
+                self.dispatch_ready(&io, ready);
+            }
+            again
+        } else {
+            false
+        };
+
         //: get proper poll timeout
         let mut sched_time: Option<u64> = None;
         {
@@ -121,12 +149,18 @@ impl Runtime {
             }
         }
 
+        #[cfg(target_os = "linux")]
+        if again {
+            sched_time = Some(0);
+        }
         let poll_result = py.detach(|| state.io.poll(events, sched_time.map(Duration::from_micros)));
 
         //: handle events
         for event in events.iter() {
             match event.token().0 {
                 TOKEN_WAKER => {}
+                #[cfg(target_os = "linux")]
+                uring::TOKEN_RING => {} // Drain at the start of the next turn.
                 TOKEN_SIGNALS => self.handle_io_signals(py, state),
                 token => {
                     //: get the handler from the token and compute our readiness word from the event
@@ -134,16 +168,7 @@ impl Runtime {
                     //        at the top of the loop cycle. Only the poll cycle can free deregistrations,
                     //        thus safety is guaranteed here.
                     let io = unsafe { &*std::ptr::with_exposed_provenance::<ScheduledIO>(token) };
-                    let ready = readiness_from_event(event);
-                    io.set_readiness(ready);
-                    //: wake and schedule work
-                    let (reader, writer) = io.wake(ready);
-                    if let Some(ev) = reader {
-                        self.add_io_handle(Box::new(ev));
-                    }
-                    if let Some(ev) = writer {
-                        self.add_io_handle(Box::new(ev));
-                    }
+                    self.dispatch_ready(io, readiness_from_event(event));
                 }
             }
         }
@@ -178,6 +203,15 @@ impl Runtime {
             .ok_or_else(|| anyhow::anyhow!("runtime is not running"))?;
         let io = Arc::new(ScheduledIO::new(fd));
         let token = Arc::as_ptr(&io).expose_provenance();
+        #[cfg(target_os = "linux")]
+        if let Some(ring) = self.ring_registry.load().as_ref() {
+            let wake = ring.register(io.clone(), interest)?;
+            self.io_registrations.pin().insert(token, io.clone());
+            if wake {
+                self.wake();
+            }
+            return Ok(io);
+        }
         self.io_registrations.pin().insert(token, io.clone());
 
         #[cfg(unix)]
@@ -203,7 +237,18 @@ impl Runtime {
         if let Some(io) = regs.remove(&token) {
             #[cfg(unix)]
             if let Some(registry) = self.io_registry.load().as_ref() {
-                _ = registry.deregister(&mut SourceFd(&io.fd));
+                #[cfg(target_os = "linux")]
+                if let Some(ring) = self.ring_registry.load().as_ref() {
+                    if ring.deregister(io.fd) {
+                        self.wake();
+                    }
+                } else {
+                    _ = registry.deregister(&mut SourceFd(&io.fd));
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    _ = registry.deregister(&mut SourceFd(&io.fd));
+                }
             }
             #[cfg(windows)]
             {
@@ -372,6 +417,11 @@ impl Runtime {
         let regs = self.io_registrations.pin();
         #[cfg(unix)]
         for (_, io) in &regs {
+            #[cfg(target_os = "linux")]
+            if state.ring.is_some() {
+                _ = io.shutdown();
+                continue;
+            }
             _ = state.io.registry().deregister(&mut SourceFd(&io.fd));
             _ = io.shutdown();
         }
@@ -403,6 +453,8 @@ impl Runtime {
         self.work_schedule.swap(None);
         self.waker.swap(None);
         self.io_registry.swap(None);
+        #[cfg(target_os = "linux")]
+        self.ring_registry.swap(None);
     }
 
     #[inline(always)]
@@ -471,6 +523,8 @@ impl Runtime {
         Self {
             io_registrations: papaya::HashMap::with_capacity(128),
             io_registry: None.into(),
+            #[cfg(target_os = "linux")]
+            ring_registry: None.into(),
             io_pending_release: Mutex::new(Vec::new()),
             io_needs_release: atomic::AtomicBool::new(false),
             #[cfg(windows)]
@@ -500,6 +554,24 @@ impl Runtime {
             threads_cb: threads,
             use_pyctx: context,
         }
+    }
+
+    #[getter(_async_workers)]
+    fn _get_async_workers(&self) -> usize {
+        self.threads_cb
+    }
+
+    fn _defer_event(&self, event: Py<crate::events::Event>) {
+        self.defer_handle(Box::new(event));
+    }
+
+    #[getter(_io_backend)]
+    fn _get_io_backend(&self) -> &'static str {
+        #[cfg(target_os = "linux")]
+        if self.ring_registry.load().is_some() {
+            return "io_uring";
+        }
+        "mio"
     }
 
     #[getter(_clock)]
@@ -637,6 +709,22 @@ impl Runtime {
     fn _run(pyself: Py<Self>, py: Python) -> PyResult<()> {
         let rself = pyself.get();
         let poll = Poll::new()?;
+        let backend = std::env::var("TONIO_IO_BACKEND").unwrap_or_else(|_| "mio".into());
+        if !matches!(backend.as_str(), "mio" | "auto" | "io_uring") {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "TONIO_IO_BACKEND must be mio, auto or io_uring",
+            ));
+        }
+        #[cfg(not(target_os = "linux"))]
+        if backend == "io_uring" {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err("io_uring requires Linux"));
+        }
+        #[cfg(target_os = "linux")]
+        let ring = match backend.as_str() {
+            "io_uring" => Some(uring::Driver::new(poll.registry())?),
+            "auto" => uring::Driver::new(poll.registry()).ok(),
+            _ => None,
+        };
         let waker = Waker::new(poll.registry(), Token(TOKEN_WAKER))?;
         let sig_sock = rself.init_sig_socket(py, poll.registry())?;
         let registry = poll.registry().try_clone()?;
@@ -644,9 +732,15 @@ impl Runtime {
         let mut state = RuntimeState {
             buf: vec![0; 4096].into_boxed_slice(),
             io: poll,
+            #[cfg(target_os = "linux")]
+            ring,
             sig_sock,
         };
 
+        #[cfg(target_os = "linux")]
+        rself
+            .ring_registry
+            .store(state.ring.as_ref().map(|driver| driver.registry.clone()));
         rself.io_registry.swap(Some(Arc::new(registry)));
         rself.waker.swap(Some(Arc::new(waker)));
 

@@ -56,6 +56,8 @@ impl PyScheduledIO {
 
 pub(crate) fn init_pymodule(module: &Bound<PyModule>) -> PyResult<()> {
     module.add_class::<PyScheduledIO>()?;
+    #[cfg(target_os = "linux")]
+    module.add_class::<super::transport::UringTransport>()?;
 
     Ok(())
 }

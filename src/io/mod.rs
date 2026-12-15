@@ -1,5 +1,9 @@
 mod py;
 pub(crate) mod schedule;
+#[cfg(target_os = "linux")]
+mod transport;
+#[cfg(target_os = "linux")]
+pub(crate) mod uring;
 
 #[cfg(unix)]
 pub(crate) type RawFd = std::os::fd::RawFd;

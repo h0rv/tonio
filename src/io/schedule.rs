@@ -226,3 +226,26 @@ pub(crate) fn readiness_from_event(event: &mio::event::Event) -> usize {
     }
     ready
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) fn readiness_from_poll(bits: i32) -> usize {
+    // Mirror Mio's Linux socket and pipe half-close semantics.
+    let has = |flags: i16| bits & i32::from(flags) != 0;
+    let mut ready = 0;
+    if has(libc::POLLIN | libc::POLLPRI) {
+        ready |= READABLE;
+    }
+    if has(libc::POLLOUT) {
+        ready |= WRITABLE;
+    }
+    if has(libc::POLLHUP) || (has(libc::POLLIN) && has(libc::POLLRDHUP)) {
+        ready |= READ_CLOSED;
+    }
+    if has(libc::POLLHUP) || (has(libc::POLLOUT) && has(libc::POLLERR)) || bits == i32::from(libc::POLLERR) {
+        ready |= WRITE_CLOSED;
+    }
+    if has(libc::POLLERR | libc::POLLNVAL) {
+        ready |= ERROR;
+    }
+    ready
+}
