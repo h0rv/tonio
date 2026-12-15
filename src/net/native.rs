@@ -140,11 +140,12 @@ impl TcpLease {
         self.receive(py, size, true)
     }
 
-    fn _write(&self, data: &[u8], offset: usize) -> PyResult<usize> {
+    #[pyo3(signature = (data, offset, second=None))]
+    fn _write(&self, data: &[u8], offset: usize, second: Option<&[u8]>) -> PyResult<usize> {
         self.write(
             data.get(offset..)
                 .ok_or_else(|| PyValueError::new_err("offset exceeds buffer"))?,
-            None,
+            second,
             true,
         )
     }
@@ -185,8 +186,8 @@ impl TcpLease {
 
 /// The caller holds the owned listener's lock for this entire nonblocking
 /// call. No integer child handles escape, even on failed Python conversion.
-#[pyfunction]
-pub(super) fn _accept_tcp_batch(fd: RawFd, limit: usize) -> PyResult<(Vec<TcpLease>, i32)> {
+#[pyfunction(signature = (fd, limit, nodelay=true))]
+pub(super) fn _accept_tcp_batch(fd: RawFd, limit: usize, nodelay: bool) -> PyResult<(Vec<TcpLease>, i32)> {
     check_limit(limit)?;
     // SAFETY: F_GETFL accepts a descriptor number and no further arguments.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -224,7 +225,7 @@ pub(super) fn _accept_tcp_batch(fd: RawFd, limit: usize) -> PyResult<(Vec<TcpLea
         }
         // SAFETY: child is a newly accepted, unaliased socket owned here.
         let stream = unsafe { TcpStream::from_raw_fd(child) };
-        stream.set_nodelay(true)?;
+        stream.set_nodelay(nodelay)?;
         result.push(TcpLease::wrap(Connection {
             registration: None,
             stream,

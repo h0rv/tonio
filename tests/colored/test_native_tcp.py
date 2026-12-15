@@ -15,11 +15,131 @@ from tonio.colored.net.owned import open_owned_listeners
 if sys.platform != 'linux':
     pytest.skip('Linux accept4 and epoll', allow_module_level=True)
 
-from tonio.colored.net.native import NativeIdlePool, accept_batch, recv, send_all
+from tonio.colored.net import native
+from tonio.colored.net.native import NativeIdlePool, TcpLease, accept_batch, accept_stream, recv, send_all
 
 
 HOST = '127.0.0.1'
 type Run = Callable[[Awaitable[None]], None]
+
+
+def test_native_stream_accept_and_idle_transfer(run: Run) -> None:
+    async def main() -> None:
+        (listener,) = await open_owned_listeners(0, host=HOST)
+        with (
+            closing(listener),
+            closing(await open_tcp_stream(HOST, listener.port)) as first,
+            closing(await open_tcp_stream(HOST, listener.port)) as second,
+            await accept_stream(listener, nodelay=False) as old,
+            await accept_stream(listener) as other,
+            NativeIdlePool(1) as pool,
+        ):
+            assert pool.try_park_stream(old)
+            assert not pool.try_park_stream(other)
+            with pytest.raises(OSError):
+                await old.recv(1)
+            await other.send_all(b'x')
+            assert await second.receive_some(1) == b'x'
+            await first.send_all(b'a')
+            first.send_eof()
+            (active,) = await pool.ready_streams(limit=1)
+            old.close()
+            with active:
+                with pytest.raises(ValueError):
+                    await active.recv(-1)
+                assert await active.recv(65536) == b'a'
+                assert await active.recv(131072) == b''
+                await active.send_all(b'', b'')
+                await active.send_all(b'h', b'i')
+            assert await first.receive_some(1) == b'h'
+            assert await first.receive_some(1) == b'i'
+            assert await first.receive_some(1) == b''
+
+    run(main())
+
+
+def test_ready_streams_closes_leases_on_wrapper_failure(run: Run, monkeypatch: pytest.MonkeyPatch) -> None:
+    retained: list[TcpLease] = []
+
+    def fail(lease: TcpLease) -> native.NativeStream:
+        retained.append(lease)
+        raise MemoryError
+
+    async def main() -> None:
+        (listener,) = await open_owned_listeners(0, host=HOST)
+        with (
+            closing(listener),
+            closing(await open_tcp_stream(HOST, listener.port)) as client,
+            await accept_stream(listener) as stream,
+            NativeIdlePool(1) as pool,
+        ):
+            assert pool.try_park_stream(stream)
+            await client.send_all(b'x')
+            monkeypatch.setattr(native, 'NativeStream', fail)
+            with pytest.raises(MemoryError):
+                await pool.ready_streams()
+            with pytest.raises(OSError):
+                retained[0].recv_nowait(1)
+
+    run(main())
+
+
+def test_native_stream_partial_vectored_writes(run: Run) -> None:
+    async def main() -> None:
+        (listener,) = await open_owned_listeners(0, host=HOST)
+        with (
+            closing(listener),
+            closing(await open_tcp_stream(HOST, listener.port)) as client,
+            await accept_stream(listener) as stream,
+        ):
+            body = bytes(range(256)) * 32768
+            parts = (b'header', body, b'', body, b'end', b'')
+            async with t.scope(immediate=True) as scope:
+                scope.spawn(stream.send_all(*parts))
+                output = bytearray(await client.receive_some(1))
+                with pytest.raises(RuntimeError):
+                    await stream.send_all(b'')
+                await client.send_all(b'r')
+                assert await stream.recv(65536) == b'r'
+                expected = b''.join(parts)
+                while len(output) < len(expected):
+                    chunk = await client.receive_some()
+                    assert chunk
+                    output.extend(chunk)
+                assert output == expected
+
+    run(main())
+
+
+def test_native_stream_cancel_and_reuse(run: Run) -> None:
+    async def main() -> None:
+        (listener,) = await open_owned_listeners(0, host=HOST)
+        with (
+            closing(listener),
+            closing(await open_tcp_stream(HOST, listener.port)) as client,
+            await accept_stream(listener) as stream,
+            NativeIdlePool(1) as pool,
+        ):
+            started = t.Event()
+
+            async def read() -> None:
+                started.set()
+                await stream.recv(65536)
+
+            async with t.scope(immediate=True) as scope:
+                scope.spawn(read())
+                scope.spawn(stream.send_all(b'w', b'x' * (16 * 1024 * 1024)))
+                await started.wait()
+                assert await client.receive_some(1) == b'w'
+                await t.sleep(0.01)
+                with pytest.raises(RuntimeError):
+                    await stream.recv(1)
+                scope.cancel()
+            await client.send_all(b'y')
+            assert await stream.recv(1) == b'y'
+            assert pool.try_park_stream(stream)
+
+    run(main())
 
 
 def test_batch_limit_half_close_and_transfer(run: Run) -> None:
