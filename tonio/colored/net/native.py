@@ -7,6 +7,7 @@ from typing import Self
 
 from ..._tonio import TcpIdle, TcpLease, _accept_tcp_batch
 from .. import sleep
+from ..io import register
 from .owned import OwnedListener
 
 
@@ -22,11 +23,18 @@ async def accept_batch(listener: OwnedListener, limit: int = 64) -> list[TcpLeas
     try:
         while True:
             with listener._lock:
-                children, status = _accept_tcp_batch(listener._socket().fileno(), limit)
+                fd = listener._socket().fileno()
+                if (io := listener._io) is None:
+                    io = listener._io = register(fd)
+                # Consume before accepting. An edge after this point survives
+                # until the arm below, so an empty queue costs one accept4.
+                io.consume_r()
+                children, status = _accept_tcp_batch(fd, limit)
             if children:
                 return children
             if status == errno.EAGAIN:
-                await listener._wait()
+                if (waiter := io.arm_r()) is not None:
+                    await waiter
             elif status:
                 raise OSError(status, os.strerror(status))
             else:

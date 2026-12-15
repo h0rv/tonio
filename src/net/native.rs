@@ -1,6 +1,6 @@
 //! Linux TCP experiments. No application framing, parsing or protocol state.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{self, IoSlice, Read, Write},
     net::TcpStream,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -188,14 +188,8 @@ impl TcpLease {
 #[pyfunction]
 pub(super) fn _accept_tcp_batch(fd: RawFd, limit: usize) -> PyResult<(Vec<TcpLease>, i32)> {
     check_limit(limit)?;
-    // SAFETY: F_GETFL accepts a descriptor number and no further arguments.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    if flags & libc::O_NONBLOCK == 0 {
-        return Err(PyValueError::new_err("blocking listener"));
-    }
+    // The owned listener verified nonblocking mode when it adopted the socket.
+    // Children inherit TCP_NODELAY from the listener, so set it there if wanted.
     let mut result = Vec::with_capacity(limit);
     let mut status = 0;
     for _ in 0..limit + 16 {
@@ -224,7 +218,6 @@ pub(super) fn _accept_tcp_batch(fd: RawFd, limit: usize) -> PyResult<(Vec<TcpLea
         }
         // SAFETY: child is a newly accepted, unaliased socket owned here.
         let stream = unsafe { TcpStream::from_raw_fd(child) };
-        stream.set_nodelay(true)?;
         result.push(TcpLease::wrap(Connection {
             registration: None,
             stream,
@@ -239,13 +232,19 @@ struct Pool {
     watch: Registration,
     epoll: Arc<OwnedFd>,
     parked: HashMap<RawFd, Connection>,
+    // Sockets that reported input while a lease held them.
+    early: HashSet<RawFd>,
+    // The last collection may have left events in the kernel queue.
+    more: bool,
     capacity: usize,
 }
 
 impl Pool {
+    // One edge-triggered watch lasts for the life of the socket. Parking a
+    // socket that has been read until EAGAIN or a short read costs no syscall.
     fn arm(&self, fd: RawFd, op: i32) -> io::Result<()> {
         let mut ev = libc::epoll_event {
-            events: (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLONESHOT) as u32,
+            events: (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLET) as u32,
             u64: fd as u64,
         };
         // SAFETY: both descriptors are owned under locks and ev lives through the call.
@@ -277,6 +276,8 @@ impl TcpIdle {
             watch,
             epoll: Arc::new(epoll),
             parked: HashMap::new(),
+            early: HashSet::new(),
+            more: true,
             capacity,
         }))))
     }
@@ -295,7 +296,11 @@ impl TcpIdle {
         }
         let fd = conn.stream.as_raw_fd();
         if conn.watched.as_ptr() == Arc::as_ptr(&pool.epoll) {
-            pool.arm(fd, libc::EPOLL_CTL_MOD)?;
+            // Input arrived while the lease was out. The caller may have read it
+            // already, so ask the kernel instead of guessing.
+            if pool.early.remove(&fd) {
+                pool.arm(fd, libc::EPOLL_CTL_MOD)?;
+            }
         } else {
             if let Some(previous) = conn.watched.upgrade() {
                 // SAFETY: both fds remain owned until the call returns. DEL
@@ -306,6 +311,8 @@ impl TcpIdle {
                 conn.watched = Weak::new();
             }
             pool.arm(fd, libc::EPOLL_CTL_ADD)?;
+            // A closed socket may have left its number behind.
+            pool.early.remove(&fd);
             conn.watched = Arc::downgrade(&pool.epoll);
         }
         conn.registration = None;
@@ -318,6 +325,12 @@ impl TcpIdle {
         let mut state = self.0.lock().unwrap();
         let pool = state.as_mut().ok_or_else(closed)?;
         pool.watch.check()?;
+        if !pool.more {
+            // The previous collection emptied the queue. Let the caller arm the
+            // watch first. A new event sets its readiness again.
+            pool.more = true;
+            return Ok(Vec::new());
+        }
         pool.watch.io.consume_r();
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; 256];
         // SAFETY: limit is bounded by events.len(). Poll and ownership transfer
@@ -326,10 +339,14 @@ impl TcpIdle {
         if n < 0 {
             return Err(io::Error::last_os_error().into());
         }
+        pool.more = n as usize == limit;
         let mut ready = Vec::with_capacity(n as usize);
         for event in &events[..n as usize] {
-            if let Some(conn) = pool.parked.remove(&(event.u64 as RawFd)) {
+            let fd = event.u64 as RawFd;
+            if let Some(conn) = pool.parked.remove(&fd) {
                 ready.push(TcpLease::wrap(conn));
+            } else {
+                pool.early.insert(fd);
             }
         }
         Ok(ready)
