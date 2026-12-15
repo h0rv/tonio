@@ -1,5 +1,6 @@
 """Exercise real loopback TCP on the ordinary TonIO worker pool."""
 
+import errno
 import os
 import sys
 from collections.abc import Awaitable, Callable
@@ -9,17 +10,93 @@ import pytest
 
 import tonio.colored as t
 from tonio.colored.net import open_tcp_stream
-from tonio.colored.net.owned import open_owned_listeners
+from tonio.colored.net.owned import OwnedListener, open_owned_listeners
 
 
 if sys.platform != 'linux':
     pytest.skip('Linux accept4 and epoll', allow_module_level=True)
 
-from tonio.colored.net.native import NativeIdlePool, accept_batch, recv, send_all
+from tonio.colored.net.native import NativeIdlePool, accept_batch, accept_one, recv, send_all
 
 
 HOST = '127.0.0.1'
 type Run = Callable[[Awaitable[None]], None]
+
+
+async def _wait_for_accept(listener: OwnedListener) -> None:
+    while True:
+        with listener._lock:
+            if listener._reading:
+                return
+        await t.yield_now()
+
+
+def test_accept_one_queued_and_nonblocking(run: Run) -> None:
+    async def main() -> None:
+        (listener,) = await open_owned_listeners(0, host=HOST)
+        with (
+            closing(listener),
+            closing(await open_tcp_stream(HOST, listener.port)) as first,
+            closing(await open_tcp_stream(HOST, listener.port)) as second,
+        ):
+            # Change kernel flags without changing Python's cached socket mode.
+            with listener._lock:
+                os.set_blocking(listener._socket().fileno(), True)
+            try:
+                with pytest.raises(ValueError, match='blocking listener'):
+                    await accept_one(listener)
+            finally:
+                with listener._lock:
+                    os.set_blocking(listener._socket().fileno(), False)
+            with closing(await accept_one(listener)) as stream:
+                assert listener._io is None
+                with pytest.raises(BlockingIOError):
+                    stream.recv_nowait(1)
+            assert await first.receive_some(1) == b''
+            (remaining,) = await accept_batch(listener, 1)
+            remaining.close()
+            assert await second.receive_some(1) == b''
+
+    run(main())
+
+
+def test_accept_one_cancel_rearm_and_close(run: Run) -> None:
+    async def main() -> None:
+        (listener,) = await open_owned_listeners(0, host=HOST)
+
+        async def accept() -> None:
+            with closing(await accept_one(listener)) as stream:
+                assert await recv(stream, 1) == b'x'
+
+        async def interrupted() -> None:
+            with pytest.raises(OSError) as exc:
+                await accept_one(listener)
+            assert exc.value.errno == errno.EBADF
+
+        with closing(listener):
+            async with t.scope(immediate=True) as scope:
+                scope.spawn(accept())
+                await _wait_for_accept(listener)
+                with pytest.raises(RuntimeError):
+                    await accept_one(listener)
+                with pytest.raises(RuntimeError):
+                    await accept_batch(listener)
+                with pytest.raises(RuntimeError):
+                    await listener.accept()
+                scope.cancel()
+            async with t.scope(immediate=True) as scope:
+                scope.spawn(accept())
+                await _wait_for_accept(listener)
+                with closing(await open_tcp_stream(HOST, listener.port)) as client:
+                    await client.send_all(b'x')
+                    assert await client.receive_some(1) == b''
+            async with t.scope(immediate=True) as scope:
+                scope.spawn(interrupted())
+                await _wait_for_accept(listener)
+                listener.close()
+            await interrupted()
+
+    run(main())
 
 
 def test_batch_limit_half_close_and_transfer(run: Run) -> None:

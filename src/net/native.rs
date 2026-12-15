@@ -9,6 +9,7 @@ use std::{
 
 use mio::Interest;
 use pyo3::{
+    IntoPyObjectExt,
     exceptions::{PyRuntimeError, PyValueError},
     prelude::*,
     types::PyBytes,
@@ -183,11 +184,9 @@ impl TcpLease {
     }
 }
 
-/// The caller holds the owned listener's lock for this entire nonblocking
-/// call. No integer child handles escape, even on failed Python conversion.
-#[pyfunction]
-pub(super) fn _accept_tcp_batch(fd: RawFd, limit: usize) -> PyResult<(Vec<TcpLease>, i32)> {
-    check_limit(limit)?;
+// Both entry points run under the owned listener lock. SOCK_NONBLOCK on
+// accept4 affects only the child, and Python's socket mode can be stale.
+fn check_listener(fd: RawFd) -> PyResult<()> {
     // SAFETY: F_GETFL accepts a descriptor number and no further arguments.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
@@ -196,12 +195,19 @@ pub(super) fn _accept_tcp_batch(fd: RawFd, limit: usize) -> PyResult<(Vec<TcpLea
     if flags & libc::O_NONBLOCK == 0 {
         return Err(PyValueError::new_err("blocking listener"));
     }
-    let mut result = Vec::with_capacity(limit);
-    let mut status = 0;
-    for _ in 0..limit + 16 {
-        if result.len() == limit {
-            break;
-        }
+    Ok(())
+}
+
+const ACCEPT_RETRIES: usize = 16;
+
+enum Accept {
+    Child(TcpLease),
+    Status(i32),
+}
+
+fn accept_next(fd: RawFd, attempts: &mut usize) -> PyResult<Accept> {
+    while *attempts > 0 {
+        *attempts -= 1;
         // SAFETY: no address requested; accept4 creates an independent socket.
         let child = unsafe {
             libc::accept4(
@@ -216,8 +222,7 @@ pub(super) fn _accept_tcp_batch(fd: RawFd, limit: usize) -> PyResult<(Vec<TcpLea
             match err.raw_os_error() {
                 Some(libc::ECONNABORTED | libc::EINTR) => continue,
                 Some(code @ (libc::EAGAIN | libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)) => {
-                    status = code;
-                    break;
+                    return Ok(Accept::Status(code));
                 }
                 _ => return Err(err.into()),
             }
@@ -225,14 +230,41 @@ pub(super) fn _accept_tcp_batch(fd: RawFd, limit: usize) -> PyResult<(Vec<TcpLea
         // SAFETY: child is a newly accepted, unaliased socket owned here.
         let stream = unsafe { TcpStream::from_raw_fd(child) };
         stream.set_nodelay(true)?;
-        result.push(TcpLease::wrap(Connection {
+        return Ok(Accept::Child(TcpLease::wrap(Connection {
             registration: None,
             stream,
             busy: [false; 2],
             watched: Weak::new(),
-        }));
+        })));
     }
-    Ok((result, status))
+    // Retry budget exhausted without EAGAIN: yield rather than waiting for an edge.
+    Ok(Accept::Status(0))
+}
+
+#[pyfunction]
+pub(super) fn _accept_tcp_one(py: Python<'_>, sock: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    let fd = sock.call_method0(pyo3::intern!(py, "fileno"))?.extract()?;
+    check_listener(fd)?;
+    let mut attempts = 1 + ACCEPT_RETRIES;
+    match accept_next(fd, &mut attempts)? {
+        Accept::Child(child) => child.into_py_any(py),
+        Accept::Status(status) => status.into_py_any(py),
+    }
+}
+
+#[pyfunction]
+pub(super) fn _accept_tcp_batch(fd: RawFd, limit: usize) -> PyResult<(Vec<TcpLease>, i32)> {
+    check_limit(limit)?;
+    check_listener(fd)?;
+    let mut result = Vec::with_capacity(limit);
+    let mut attempts = limit + ACCEPT_RETRIES;
+    while result.len() < limit {
+        match accept_next(fd, &mut attempts)? {
+            Accept::Child(child) => result.push(child),
+            Accept::Status(status) => return Ok((result, status)),
+        }
+    }
+    Ok((result, 0))
 }
 
 struct Pool {

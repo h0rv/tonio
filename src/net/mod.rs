@@ -11,6 +11,7 @@ pub(crate) fn init_pymodule(module: &Bound<PyModule>) -> PyResult<()> {
         module.add_class::<native::TcpLease>()?;
         module.add_class::<native::TcpIdle>()?;
         module.add_function(wrap_pyfunction!(native::_accept_tcp_batch, module)?)?;
+        module.add_function(wrap_pyfunction!(native::_accept_tcp_one, module)?)?;
     }
     module.add_class::<socket::Socket>()?;
     module.add_class::<tls::TLSStream>()?;

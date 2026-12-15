@@ -5,12 +5,56 @@ import os
 from threading import Lock
 from typing import Self
 
-from ..._tonio import TcpIdle, TcpLease, _accept_tcp_batch
-from .. import sleep
+from ..._tonio import TcpIdle, TcpLease, _accept_tcp_batch, _accept_tcp_one
+from .. import io, sleep, yield_now
 from .owned import OwnedListener
 
 
-__all__ = ['NativeIdlePool', 'TcpLease', 'accept_batch', 'recv', 'send_all']
+__all__ = ['NativeIdlePool', 'TcpLease', 'accept_batch', 'accept_one', 'recv', 'send_all']
+
+
+async def accept_one(listener: OwnedListener) -> TcpLease:
+    """Wait for one client. The caller owns the returned stream."""
+    reserved = False
+    pending: io.ScheduledIO | None = None
+    try:
+        while True:
+            with listener._lock:
+                if not reserved and listener._reading:
+                    raise RuntimeError('another accept is in progress')
+                sock = listener._socket()
+                if pending is not None:
+                    pending.consume_r()
+                    pending = None
+                result = _accept_tcp_one(sock)
+                if isinstance(result, TcpLease):
+                    if reserved:
+                        listener._reading = reserved = False
+                    return result
+
+                # Arm before consuming, as in _Endpoint._wait. Fold arming into
+                # the syscall lock and consumption into the retry lock.
+                waiter = None
+                if result == errno.EAGAIN:
+                    if listener._io is None:
+                        listener._io = io.register(sock.fileno())
+                    waiter = listener._io.arm_r()
+                    if waiter is None:
+                        listener._io.consume_r()
+                    else:
+                        pending = listener._io
+                elif result:
+                    raise OSError(result, os.strerror(result))
+                listener._reading = reserved = True
+            if waiter is not None:
+                await waiter
+            else:
+                # Cached readiness may be stale, or the retry budget ran out.
+                await yield_now()
+    finally:
+        if reserved:
+            with listener._lock:
+                listener._reading = False
 
 
 async def accept_batch(listener: OwnedListener, limit: int = 64) -> list[TcpLease]:
