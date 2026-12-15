@@ -1,8 +1,5 @@
 use pyo3::{IntoPyObjectExt, PyTraverseError, PyVisit, prelude::*, types::PyList};
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex, atomic},
-};
+use std::sync::{Arc, Mutex, atomic};
 
 use crate::{
     errors::abort,
@@ -11,10 +8,43 @@ use crate::{
     time::{Timer, secs_to_micros},
 };
 
+// A private event usually has one waiter, and that waiter usually watches
+// just this event. Neither direction needs a separate allocation in that case.
+enum OneOrMany<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+impl<T> std::ops::Deref for OneOrMany<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        match self {
+            Self::One(value) => std::slice::from_ref(value),
+            Self::Many(values) => values,
+        }
+    }
+}
+
+impl<T> OneOrMany<T> {
+    fn push(&mut self, value: T) {
+        match self {
+            Self::Many(values) if values.capacity() > 0 => values.push(value),
+            Self::Many(_) => *self = Self::One(value),
+            Self::One(_) => {
+                let Self::One(first) = std::mem::replace(self, Self::Many(Vec::new())) else {
+                    unreachable!()
+                };
+                *self = Self::Many(vec![first, value]);
+            }
+        }
+    }
+}
+
 #[pyclass(frozen, subclass, module = "tonio._tonio")]
 pub(crate) struct Event {
     flag: atomic::AtomicBool,
-    watchers: Mutex<VecDeque<Waker>>,
+    watchers: Mutex<OneOrMany<Waker>>,
     dirty: atomic::AtomicBool,
 }
 
@@ -22,8 +52,16 @@ impl Event {
     #[inline]
     fn notify(&self, py: Python) {
         let mut guard = self.watchers.lock().unwrap();
-        while let Some(waker) = guard.pop_front() {
-            waker.wake(py);
+        match &mut *guard {
+            OneOrMany::One(waker) => {
+                waker.wake(py);
+                *guard = OneOrMany::Many(Vec::new());
+            }
+            OneOrMany::Many(wakers) => {
+                for waker in wakers.drain(..) {
+                    waker.wake(py);
+                }
+            }
         }
         self.dirty.store(false, atomic::Ordering::Relaxed);
     }
@@ -42,15 +80,21 @@ impl Event {
             waker.wake(py);
             return;
         }
-        guard.push_back(waker);
+        guard.push(waker);
         self.dirty.store(true, atomic::Ordering::Relaxed);
     }
 
     #[inline]
     fn rem_stale_wakers(&self) {
         let mut guard = self.watchers.lock().unwrap();
-        while guard.back().is_some_and(|waker| waker.target.is_dead()) {
-            guard.pop_back();
+        match &mut *guard {
+            OneOrMany::One(waker) if waker.target.is_dead() => *guard = OneOrMany::Many(Vec::new()),
+            OneOrMany::One(_) => {}
+            OneOrMany::Many(wakers) => {
+                while wakers.last().is_some_and(|waker| waker.target.is_dead()) {
+                    wakers.pop();
+                }
+            }
         }
         if guard.is_empty() {
             self.dirty.store(false, atomic::Ordering::Relaxed);
@@ -65,7 +109,7 @@ impl Event {
         Self {
             flag: false.into(),
             dirty: false.into(),
-            watchers: Mutex::new(VecDeque::new()),
+            watchers: Mutex::new(OneOrMany::Many(Vec::new())),
         }
     }
 
@@ -132,8 +176,8 @@ enum WaiterWakeMode {
 #[pyclass(frozen, module = "tonio._tonio")]
 pub(crate) struct Waiter {
     registered: atomic::AtomicBool,
-    aborted: Arc<atomic::AtomicBool>,
-    events: Vec<Py<Event>>,
+    aborted: atomic::AtomicBool,
+    events: OneOrMany<Py<Event>>,
     timeout: Option<usize>,
     wake_on: WaiterWakeMode,
     checkpoint_gen: arc_swap::ArcSwapOption<PyGenSuspension>,
@@ -144,8 +188,8 @@ impl Waiter {
     pub(crate) fn from_event(py: Python, event: Py<Event>, timeout: Option<usize>) -> Py<Self> {
         let slf = Self {
             registered: false.into(),
-            aborted: Arc::new(false.into()),
-            events: vec![event],
+            aborted: false.into(),
+            events: OneOrMany::One(event),
             timeout,
             wake_on: WaiterWakeMode::All,
             checkpoint_gen: None.into(),
@@ -157,8 +201,8 @@ impl Waiter {
     pub fn new_for_suspension() -> Self {
         Self {
             registered: false.into(),
-            aborted: Arc::new(false.into()),
-            events: vec![],
+            aborted: false.into(),
+            events: OneOrMany::Many(Vec::new()),
             timeout: None,
             wake_on: WaiterWakeMode::All,
             checkpoint_gen: None.into(),
@@ -166,10 +210,12 @@ impl Waiter {
         }
     }
 
-    fn build_sentinel(&self, py: Python) -> Option<Sentinel> {
+    // Only an all-of wait needs a result holder. A single event or timer
+    // should not reserve a mutex and vector for results it can never use.
+    fn build_sentinel(&self, py: Python) -> Option<Box<Sentinel>> {
         match (self.events.len(), &self.wake_on) {
             (0..=1, _) => None,
-            (v, WaiterWakeMode::All) => Some(Sentinel::new(py, v)),
+            (v, WaiterWakeMode::All) => Some(Box::new(Sentinel::new(py, v))),
             (_, WaiterWakeMode::Any) => None,
         }
     }
@@ -271,7 +317,6 @@ impl Waiter {
                 let suspension = Arc::new(PyAsyncGenSuspension::from_gen(
                     target,
                     sentinel,
-                    rself.aborted.clone(),
                     Some(Arc::new(pyself.clone_ref(py))),
                 ));
                 rself.checkpoint_asyncgen.swap(Some(suspension.clone()));
@@ -288,7 +333,6 @@ impl Waiter {
                     let suspension = Arc::new(PyAsyncGenSuspension::from_gen(
                         target,
                         sentinel,
-                        rcheckpoint.aborted.clone(),
                         Some(checkpoint.clone()),
                     ));
                     rcheckpoint.checkpoint_asyncgen.swap(Some(suspension.clone()));
@@ -298,7 +342,7 @@ impl Waiter {
                     }
                     suspension
                 }
-                _ => PyAsyncGenSuspension::from_gen(target, sentinel, Arc::new(false.into()), None).into(),
+                _ => PyAsyncGenSuspension::from_gen(target, sentinel, None).into(),
             };
             rself.register(py, runtime, Suspension::AsyncGen(suspension));
         } else {
@@ -349,8 +393,8 @@ impl Waiter {
     pub fn new(events: Vec<Py<Event>>, timeout: Option<usize>) -> Self {
         Self {
             registered: false.into(),
-            aborted: Arc::new(false.into()),
-            events,
+            aborted: false.into(),
+            events: OneOrMany::Many(events),
             timeout,
             wake_on: WaiterWakeMode::All,
             checkpoint_gen: None.into(),
@@ -371,8 +415,8 @@ impl Waiter {
         }
         Self {
             registered: false.into(),
-            aborted: Arc::new(false.into()),
-            events,
+            aborted: false.into(),
+            events: OneOrMany::Many(events),
             timeout,
             wake_on: WaiterWakeMode::Any,
             checkpoint_gen: None.into(),
@@ -594,9 +638,7 @@ impl Suspension {
     pub(crate) fn is_dead(&self) -> bool {
         match self {
             Self::Gen(inner) => inner.consumed.load(atomic::Ordering::Acquire),
-            Self::AsyncGen(inner) => {
-                inner.consumed.load(atomic::Ordering::Acquire) || inner.aborted.load(atomic::Ordering::Acquire)
-            }
+            Self::AsyncGen(inner) => inner.consumed.load(atomic::Ordering::Acquire) || inner.is_aborted(),
         }
     }
 }
@@ -617,7 +659,7 @@ pub(crate) struct PyGenSuspension {
     pub target: SuspensionTarget,
     consumed: atomic::AtomicBool,
     is_checkpoint: bool,
-    sentinel: Option<Sentinel>,
+    sentinel: Option<Box<Sentinel>>,
     checkpoint: Option<Arc<Py<Waiter>>>,
 }
 
@@ -625,7 +667,7 @@ impl PyGenSuspension {
     pub(crate) fn from_gen(
         target: SuspensionTarget,
         parent: Option<PyGenSuspensionData>,
-        sentinel: Option<Sentinel>,
+        sentinel: Option<Box<Sentinel>>,
         checkpoint: Option<Arc<Py<Waiter>>>,
     ) -> Self {
         Self {
@@ -818,23 +860,27 @@ impl PyGenSuspension {
 pub(crate) struct PyAsyncGenSuspension {
     pub target: SuspensionTarget,
     consumed: atomic::AtomicBool,
-    sentinel: Option<Sentinel>,
-    aborted: Arc<atomic::AtomicBool>,
+    sentinel: Option<Box<Sentinel>>,
     checkpoint: Option<Arc<Py<Waiter>>>,
 }
 
 impl PyAsyncGenSuspension {
+    #[inline]
+    fn is_aborted(&self) -> bool {
+        self.checkpoint
+            .as_ref()
+            .is_some_and(|cp| cp.get().aborted.load(atomic::Ordering::Acquire))
+    }
+
     pub(crate) fn from_gen(
         target: SuspensionTarget,
-        sentinel: Option<Sentinel>,
-        aborted: Arc<atomic::AtomicBool>,
+        sentinel: Option<Box<Sentinel>>,
         checkpoint: Option<Arc<Py<Waiter>>>,
     ) -> Self {
         Self {
             target,
             consumed: false.into(),
             sentinel,
-            aborted,
             checkpoint,
         }
     }
@@ -897,7 +943,7 @@ impl PyAsyncGenSuspension {
     }
 
     pub fn resume(&self, py: Python, runtime: &Runtime, value: Py<PyAny>, order: usize) {
-        if self.aborted.load(atomic::Ordering::Acquire) {
+        if self.is_aborted() {
             return;
         }
         if let Some(sentinel) = &self.sentinel {
@@ -917,7 +963,7 @@ impl PyAsyncGenSuspension {
     }
 
     pub fn skip(&self, py: Python, runtime: &Runtime) {
-        if self.aborted.load(atomic::Ordering::Acquire) {
+        if self.is_aborted() {
             return;
         }
         if let Some(sentinel) = &self.sentinel {
