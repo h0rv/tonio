@@ -143,8 +143,10 @@ def new(
     threads: int | None = None,
     blocking_threadpool_size: int = 128,
     blocking_threadpool_idle_ttl: int = 30,
+    current_thread: bool = False,
 ) -> Runtime:
-    threads = threads or multiprocessing.cpu_count()
+    # The calling thread polls I/O and runs every coroutine. No worker threads.
+    threads = 0 if current_thread else threads or multiprocessing.cpu_count()
     runtime = Runtime(
         threads=threads,
         threads_blocking=blocking_threadpool_size,
@@ -163,6 +165,7 @@ def run(
     threads: int | None = None,
     blocking_threadpool_size: int = 128,
     blocking_threadpool_idle_ttl: int = 30,
+    current_thread: bool = False,
 ):
     runtime = new(
         context=context,
@@ -170,5 +173,6 @@ def run(
         threads=threads,
         blocking_threadpool_size=blocking_threadpool_size,
         blocking_threadpool_idle_ttl=blocking_threadpool_idle_ttl,
+        current_thread=current_thread,
     )
     return runtime.run_until_complete(coro)

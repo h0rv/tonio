@@ -29,8 +29,11 @@ use crate::{
     },
     // py::copy_context,
     time::Timer,
-    work::{LOCAL_WORKER, WorkSchedule, work_loop},
+    work::{LOCAL_WORKER, WorkSchedule, WorkerState, work_loop},
 };
+
+//: handles the current-thread runtime runs between two I/O polls
+const CURRENT_THREAD_BUDGET: usize = 64;
 
 pub struct RuntimeState {
     buf: Box<[u8]>,
@@ -79,6 +82,7 @@ impl Runtime {
         py: Python,
         state: &mut RuntimeState,
         events: &mut event::Events,
+        nonblocking: bool,
     ) -> std::result::Result<(), std::io::Error> {
         //: release deregistered entries
         //  NOTE: This is the only place `Arc`s are dropped, and it runs strictly between poll batches:
@@ -121,7 +125,17 @@ impl Runtime {
             }
         }
 
-        let poll_result = py.detach(|| state.io.poll(events, sched_time.map(Duration::from_micros)));
+        let timeout = if nonblocking {
+            Some(Duration::ZERO)
+        } else {
+            sched_time.map(Duration::from_micros)
+        };
+        //: a zero timeout never blocks, thus there is no reason to release the thread state
+        let poll_result = if timeout == Some(Duration::ZERO) {
+            state.io.poll(events, timeout)
+        } else {
+            py.detach(|| state.io.poll(events, timeout))
+        };
 
         //: handle events
         for event in events.iter() {
@@ -414,10 +428,21 @@ impl Runtime {
         let local = LOCAL_WORKER.with(Cell::get);
         if local.is_null() {
             self.work_injector.push(handle);
+            self.wake_current_thread();
         } else {
             unsafe { (*local).push(handle) };
         }
         self.maybe_unpark_workers();
+    }
+
+    //: The current-thread runtime has no worker to unpark. Work pushed by another
+    //  thread must interrupt the poll. Work pushed by the runtime thread itself is
+    //  picked up before the next blocking poll.
+    #[inline(always)]
+    fn wake_current_thread(&self) {
+        if self.threads_cb == 0 && LOCAL_WORKER.with(Cell::get).is_null() {
+            self.wake();
+        }
     }
 
     #[inline]
@@ -425,11 +450,14 @@ impl Runtime {
         self.work_injector.push(handle);
         if let Some(sched) = self.work_schedule.load().as_ref() {
             sched.unpark();
+        } else {
+            self.wake_current_thread();
         }
     }
 
     pub fn defer_handle(&self, handle: BoxedHandle) {
         self.work_injector.push(handle);
+        self.wake_current_thread();
         self.maybe_unpark_workers();
     }
 
@@ -447,7 +475,88 @@ impl Runtime {
             guard.push(timer);
             !earlier_head
         } {
-            self.wake();
+            //: the current-thread runtime reads the timer heap before every poll
+            if self.threads_cb != 0 || LOCAL_WORKER.with(Cell::get).is_null() {
+                self.wake();
+            }
+        }
+    }
+}
+
+impl Runtime {
+    //: One thread polls I/O and runs coroutines. No handoff to a worker, no parking.
+    //  Ready I/O and timers enter through the injector and alternate with local work,
+    //  so a coroutine that keeps rescheduling itself cannot starve them.
+    fn run_current_thread(
+        pyself: &Py<Self>,
+        py: Python,
+        state: &mut RuntimeState,
+        events: &mut event::Events,
+    ) -> PyResult<()> {
+        let rself = pyself.get();
+        let worker = Worker::new_fifo();
+        let mut work_state = WorkerState {
+            read_buf: vec![0; 262_144].into_boxed_slice(),
+        };
+        LOCAL_WORKER.with(|c| c.set(&raw const worker));
+        rself.work_stopping.store(false, atomic::Ordering::Release);
+
+        #[cfg(unix)]
+        let _sigmask = SigMaskGuard::block_sigchld();
+
+        let result = loop {
+            let mut pending = true;
+            for turn in 0..CURRENT_THREAD_BUDGET {
+                if rself.stopping.load(atomic::Ordering::Acquire) {
+                    break;
+                }
+                let handle = if turn % 2 == 0 {
+                    Self::steal_injected(rself).or_else(|| worker.pop())
+                } else {
+                    worker.pop().or_else(|| Self::steal_injected(rself))
+                };
+                let Some(handle) = handle else {
+                    pending = false;
+                    break;
+                };
+                handle.run(py, pyself, &mut work_state);
+            }
+            if rself.stopping.load(atomic::Ordering::Acquire) {
+                break Ok(());
+            }
+            if let Err(err) = rself.poll(py, state, events, pending)
+                && err.kind() != std::io::ErrorKind::Interrupted
+            {
+                rself.sig_loop_unhandled.swap(false, atomic::Ordering::Relaxed);
+                break Err(err.into());
+            }
+        };
+
+        let result = result.and_then(|()| {
+            if rself.sig_loop_unhandled.swap(false, atomic::Ordering::Relaxed) {
+                py.check_signals()?;
+                return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                    "Unhandled signal in poll loop",
+                ));
+            }
+            Ok(())
+        });
+
+        //: drop queued handles while the thread state is still attached
+        while worker.pop().is_some() {}
+        LOCAL_WORKER.with(|c| c.set(std::ptr::null()));
+        rself.teardown(py, state, Arc::new((Mutex::new(0), Condvar::new())));
+        result
+    }
+
+    #[inline(always)]
+    fn steal_injected(&self) -> Option<BoxedHandle> {
+        loop {
+            match self.work_injector.steal() {
+                crossbeam_deque::Steal::Success(handle) => return Some(handle),
+                crossbeam_deque::Steal::Retry => {}
+                crossbeam_deque::Steal::Empty => return None,
+            }
         }
     }
 }
@@ -650,6 +759,10 @@ impl Runtime {
         rself.io_registry.swap(Some(Arc::new(registry)));
         rself.waker.swap(Some(Arc::new(waker)));
 
+        if rself.threads_cb == 0 {
+            return Self::run_current_thread(&pyself, py, &mut state, &mut events);
+        }
+
         let n = rself.threads_cb;
         let mut workers = Vec::with_capacity(n);
         let mut parkers = Vec::with_capacity(n);
@@ -684,7 +797,7 @@ impl Runtime {
             if rself.stopping.load(atomic::Ordering::Acquire) {
                 break;
             }
-            if let Err(err) = rself.poll(py, &mut state, &mut events) {
+            if let Err(err) = rself.poll(py, &mut state, &mut events, false) {
                 if err.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
