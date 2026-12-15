@@ -258,7 +258,7 @@ class OwnedListener(_Endpoint):
         with self._lock:
             return self._socket().getsockname()[1]
 
-    async def accept(self) -> OwnedStream:
+    async def accept(self, *, nodelay: bool = True) -> OwnedStream:
         waiting = False
         try:
             while True:
@@ -283,15 +283,17 @@ class OwnedListener(_Endpoint):
                     self._reading = False
         try:
             sock.setblocking(False)
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, int(nodelay))
         except BaseException:
             sock.close()
             raise
         return OwnedStream._from_socket(sock)
 
 
-async def open_owned_listeners(port: int, *, host: str) -> list[OwnedListener]:
+async def open_owned_listeners(port: int, *, host: str, backlog: int = 4096) -> list[OwnedListener]:
     """Listen on each distinct TCP address, sharing one port even for port zero."""
+    if backlog < 1:
+        raise ValueError('backlog must be positive')
     if not 0 <= port <= 65535:
         raise OverflowError('port must be in 0..65535')
     addresses = await t.spawn_blocking(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM, 0, socket.AI_PASSIVE)
@@ -311,7 +313,7 @@ async def open_owned_listeners(port: int, *, host: str) -> list[OwnedListener]:
             if family == socket.AF_INET6:
                 sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             sock.bind((address[0], port, *address[2:]))
-            sock.listen(4096)
+            sock.listen(backlog)
             listener = OwnedListener._from_socket(sock)
             listeners.append(listener)
             if port == 0:

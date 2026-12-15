@@ -94,6 +94,7 @@ struct PyAsyncGenScope {
 #[derive(Default)]
 struct AsyncScopeState {
     stack: Vec<(Py<Waiter>, Py<Event>)>,
+    next_sweep: usize,
     consumed: u8,
     joining: bool,
     cancelled: bool,
@@ -134,7 +135,16 @@ impl PyAsyncGenScope {
             if state.consumed > 1 || (self.immediate && state.cancelled) {
                 return Ok(py.None());
             }
+            // A long-lived immediate scope may admit millions of short-lived children.
+            // Sweep only after enough new admissions to amortize scanning live children.
+            let mut finished = Vec::new();
+            if self.immediate && state.stack.len() >= state.next_sweep.max(64) {
+                finished.extend(state.stack.extract_if(.., |(_, event)| event.get().is_set()));
+                state.next_sweep = state.stack.len().saturating_mul(2);
+            }
             state.stack.push((waiter.clone_ref(py), event.clone_ref(py)));
+            drop(state);
+            drop(finished);
         }
         match pygen.call1((&event, waiter)) {
             Ok(coro) => Ok(coro.unbind()),

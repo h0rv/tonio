@@ -128,6 +128,32 @@ async def test_parent_cancels_nested_join_and_waits_for_cleanup() -> None:
     assert order == ['child', 'parent']
 
 
+@pytest.mark.tonio
+async def test_sweeping_completed_children_preserves_live_checkpoints() -> None:
+    started, cleaned, never = t.Event(), t.Event(), t.Event()
+
+    async def long_lived() -> None:
+        try:
+            started.set()
+            await never.wait()
+        finally:
+            cleaned.set()
+
+    async def complete(done: t.Event) -> None:
+        done.set()
+
+    async with t.scope(immediate=True) as scope:
+        scope.spawn(long_lived())
+        await started.wait()
+        for _ in range(256):
+            done = t.Event()
+            scope.spawn(complete(done))
+            await done.wait()
+        assert not cleaned.is_set()
+        scope.cancel()
+    assert cleaned.is_set()
+
+
 def test_cancel_closes_unstarted_coroutines(run, monkeypatch):
     scope = t.scope(immediate=True)
     track = scope._track
