@@ -23,6 +23,7 @@ pub(crate) enum Poll {
 
 impl Poll {
     /// The value for `__next__` and `send`, which signal completion with `StopIteration`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn into_yield(self) -> PyResult<Py<PyAny>> {
         match self {
             Self::Wait(yielded) => Ok(yielded),

@@ -48,6 +48,7 @@ pub(crate) struct ScheduledIO {
     #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fd: RawFd,
     /// Position in the runtime's table of live registrations.
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) slot: atomic::AtomicUsize,
     readiness: atomic::AtomicUsize,
     tick_r: atomic::AtomicU8,
@@ -213,6 +214,7 @@ impl ScheduledIO {
     /// Wait for one direction without an Event. `None` means readiness is cached and the
     /// caller should retry its syscall. The waker is installed when the runtime registers
     /// the returned waiter, and `register_waker` closes the gap since this check.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn arm_direct(self: &Arc<Self>, py: Python, writing: bool) -> Option<Py<Waiter>> {
         let mask = if writing { WRITE_ALL } else { READ_ALL };
         if self.readiness.load(atomic::Ordering::Acquire) & (mask | SHUTDOWN) != 0 {
