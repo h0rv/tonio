@@ -131,18 +131,20 @@ async def test_parent_cancels_nested_join_and_waits_for_cleanup() -> None:
 def test_cancel_closes_unstarted_coroutines(run):
     seen = []
 
-    async def child():
-        seen.append('started')
+    async def child(name):
+        seen.append(name)
 
     async def main():
         scope = t.scope(immediate=True)
-        tracked, late = child(), child()
+        queued, late = child('queued'), child('late')
         async with scope:
-            scope.spawn(tracked)
+            scope.spawn(queued)
             scope.cancel()
             scope.spawn(late)
-        assert inspect.getcoroutinestate(tracked) == inspect.CORO_CLOSED
+        # Another worker may have started the queued child before cancel ran. Either way it is
+        # not left suspended and never awaited. The late one never gets to start.
+        assert inspect.getcoroutinestate(queued) == inspect.CORO_CLOSED
         assert inspect.getcoroutinestate(late) == inspect.CORO_CLOSED
 
     run(main())
-    assert not seen
+    assert 'late' not in seen
