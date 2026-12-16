@@ -71,7 +71,7 @@ class _Endpoint:
             if self._sock is not None:
                 self._release().close()
 
-    async def _wait(self, *, writing: bool = False) -> None:
+    async def _wait(self, *, writing: bool = False, after_eagain: bool = False) -> None:
         with self._lock:
             if self._io is None:
                 self._io = t.io.register(self._socket().fileno())
@@ -86,8 +86,12 @@ class _Endpoint:
             self._socket()
             if writing:
                 io.consume_w()
-            else:
+            elif waiter is None and after_eagain:
                 io.consume_r()
+            else:
+                # Keep a close or error edge: a short read does not report it, and the
+                # next recv skips its syscall after a short read.
+                io.consume_readable()
         if waiter is None:
             # Cached readiness can be stale. Never spin on immediate arms.
             await t.yield_now()
@@ -177,7 +181,8 @@ class OwnedStream(_Endpoint):
                     raise RuntimeError('another read is in progress')
                 # A short read emptied the socket buffer. Wait for the next edge
                 # instead of paying for a read that can only say "try again".
-                if not self._drained:
+                tried = not self._drained
+                if tried:
                     try:
                         data = self._socket().recv(size)
                         self._drained = 0 < len(data) < size
@@ -187,14 +192,14 @@ class OwnedStream(_Endpoint):
                 self._reading = True
             try:
                 while True:
-                    await self._wait()
+                    await self._wait(after_eagain=tried)
                     with self._lock:
                         try:
                             data = self._socket().recv(size)
                             self._drained = 0 < len(data) < size
                             return data
                         except BlockingIOError:
-                            pass
+                            tried = True
             finally:
                 with self._lock:
                     self._reading = False
@@ -298,7 +303,7 @@ class OwnedListener(_Endpoint):
                 if aborted:
                     await t.yield_now()
                 else:
-                    await self._wait()
+                    await self._wait(after_eagain=True)
         finally:
             if waiting:
                 with self._lock:

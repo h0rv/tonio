@@ -513,7 +513,7 @@ async def main():
 ```
 </td></tr></table>
 
-When you `yield` on the scope, it will wait for all the spawned coroutines to end. If the scope was canceled, then all the pending coroutines will be canceled. By default, an exception in the scope context won't cancel the scope itself. If you want those exceptions to cancel the scope, you can pass `cancel_on_exc=True` to `scope`.
+When you `yield` on the scope, it will wait for all the spawned coroutines to end. If the scope was canceled, then all the pending coroutines will be canceled, and leaving the scope waits until each of them has finished, so no child runs after the `async with` block ends. By default, an exception in the scope context won't cancel the scope itself. If you want those exceptions to cancel the scope, you can pass `cancel_on_exc=True` to `scope`.
 
 > **Note:** as you can see, the *colored* version of `scope` doesn't require to be `await`ed, as it will *yield* when exiting the context.
 

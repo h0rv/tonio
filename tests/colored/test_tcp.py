@@ -361,6 +361,107 @@ def test_receive_larger_than_one_buffer(run: Run) -> None:
     run(main())
 
 
+def test_end_of_stream_arriving_with_the_last_bytes_is_not_lost(run: Run) -> None:
+    # The data and the FIN land in one readiness batch while the reader is parked. The short read
+    # that follows must still see the end of the stream on the next call.
+    async def main() -> None:
+        async with _listen() as listener:
+            for _ in range(30):
+                async with _connect(listener) as (client, server):
+
+                    async def read() -> tuple[bytes, bytes]:
+                        return await server.recv(4096), await server.recv(4096)
+
+                    async def write() -> None:
+                        await tonio.sleep(0.005)
+                        await client.send_all(b'last bytes')
+                        client.send_eof()
+
+                    async with tonio.scope(cancel_on_exc=True) as scope:
+                        scope.spawn(write())
+                        result, completed = await tonio.time.timeout(read(), 5)
+                    assert completed, 'recv never saw the end of the stream'
+                    assert result == (b'last bytes', b'')
+
+    run(main())
+
+
+def test_operations_finish_when_driven_by_hand(run: Run) -> None:
+    # The runtime awaits through am_send. Iterating by hand takes the StopIteration path.
+    async def main() -> None:
+        async with _listen() as listener, _connect(listener) as (client, server):
+            await client.send_all(b'hello')
+            await tonio.sleep(0.01)
+            with pytest.raises(StopIteration) as received:
+                next(server.recv(16).__await__())
+            assert received.value.value == b'hello'
+            with pytest.raises(StopIteration) as sent:
+                next(server.send_all(b'back').__await__())
+            assert sent.value.value is None
+            assert await _read_to_eof_after(client, server) == b'back'
+
+    async def _read_to_eof_after(client: net.SocketStream, server: TcpStream) -> bytes:
+        server.close()
+        return await _read_to_eof(client)
+
+    run(main())
+
+
+def test_held_operations_are_never_recycled(run: Run) -> None:
+    async def main() -> None:
+        async with _listen() as listener, _connect(listener) as (client, server):
+            first, second = server.recv(2), server.recv(2)
+            assert first is not second
+            await client.send_all(b'abcd')
+            assert await first == b'ab'
+            with pytest.raises(RuntimeError, match='already finished'):
+                await first
+            # The finished operation went back to its stream and starts a fresh read.
+            third = server.recv(2)
+            assert await third == b'cd'
+            second.close()
+            held = server.send_all(b'x')
+            again = server.send_all(b'y')
+            assert held is not again
+            await held
+            await again
+            server.close()
+            assert await _read_to_eof(client) == b'xy'
+
+    run(main())
+
+
+def test_recycled_registrations_start_clean(run: Run) -> None:
+    # Closing a stream with a parked reader hands its readiness entry back to the runtime.
+    # The next connection must not inherit the shutdown mark, the waiter or old readiness.
+    async def main() -> None:
+        async with _listen() as listener:
+            for round_number in range(40):
+                async with _connect(listener) as (client, server):
+                    await client.send_all(b'x' * (round_number % 5))
+                    await tonio.sleep(0)
+                    parked = tonio.Event()
+
+                    async def reader(conn: TcpStream = server, started: tonio.Event = parked) -> None:
+                        started.set()
+                        with pytest.raises(OSError):
+                            while await conn.recv(64):
+                                pass
+
+                    async with tonio.scope() as scope:
+                        scope.spawn(reader())
+                        await parked.wait()
+                        await tonio.sleep(0)
+                        server.close()
+                async with _connect(listener) as (client, server):
+                    await client.send_all(b'ping')
+                    assert await server.recv(16) == b'ping'
+                    await server.send_all(b'pong')
+                    assert await client.receive_some(16) == b'pong'
+
+    run(main())
+
+
 def test_many_connections_leave_no_descriptors(run: Run) -> None:
     async def main() -> None:
         baseline = _open_fds()

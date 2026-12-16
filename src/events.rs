@@ -188,6 +188,7 @@ impl Waiter {
         Py::new(py, slf).unwrap()
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn for_io(py: Python, io: Arc<ScheduledIO>, writing: bool) -> Py<Self> {
         let slf = Self {
             registered: false.into(),

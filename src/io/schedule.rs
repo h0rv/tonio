@@ -47,6 +47,9 @@ struct Waiters {
 pub(crate) struct ScheduledIO {
     #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fd: RawFd,
+    /// Position in the runtime's table of live registrations.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) slot: atomic::AtomicUsize,
     readiness: atomic::AtomicUsize,
     tick_r: atomic::AtomicU8,
     tick_w: atomic::AtomicU8,
@@ -57,11 +60,22 @@ impl ScheduledIO {
     pub(crate) fn new(fd: RawFd) -> Self {
         Self {
             fd,
+            slot: atomic::AtomicUsize::new(0),
             readiness: atomic::AtomicUsize::new(0),
             tick_r: atomic::AtomicU8::new(0),
             tick_w: atomic::AtomicU8::new(0),
             waiters: Mutex::new(Waiters::default()),
         }
+    }
+
+    /// Make a released entry ready for another descriptor. Needs exclusive access, which the
+    /// runtime only has once nothing else holds the entry.
+    pub(crate) fn reset(&mut self, fd: RawFd) {
+        self.fd = fd;
+        *self.readiness.get_mut() = 0;
+        *self.tick_r.get_mut() = 0;
+        *self.tick_w.get_mut() = 0;
+        *self.waiters.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = Waiters::default();
     }
 
     #[cfg(target_os = "linux")]
@@ -200,6 +214,7 @@ impl ScheduledIO {
     /// Wait for one direction without an Event. `None` means readiness is cached and the
     /// caller should retry its syscall. The waker is installed when the runtime registers
     /// the returned waiter, and `register_waker` closes the gap since this check.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn arm_direct(self: &Arc<Self>, py: Python, writing: bool) -> Option<Py<Waiter>> {
         let mask = if writing { WRITE_ALL } else { READ_ALL };
         if self.readiness.load(atomic::Ordering::Acquire) & (mask | SHUTDOWN) != 0 {
@@ -240,6 +255,11 @@ impl ScheduledIO {
 
     pub(crate) fn consume_r(&self) -> bool {
         self.consume(READ_ALL)
+    }
+
+    /// Drain only the data edge. Close and error bits stay until a syscall reports them.
+    pub(crate) fn consume_readable(&self) -> bool {
+        self.consume(READABLE)
     }
 
     pub(crate) fn consume_w(&self) -> bool {
