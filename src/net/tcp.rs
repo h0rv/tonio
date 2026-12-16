@@ -147,6 +147,8 @@ struct StreamState {
 pub(super) struct TcpStream {
     state: Mutex<Option<StreamState>>,
     disconnected: AtomicBool,
+    recv_cache: Mutex<Option<Py<RecvOp>>>,
+    send_cache: Mutex<Option<Py<SendOp>>>,
 }
 
 impl TcpStream {
@@ -162,6 +164,8 @@ impl TcpStream {
                 drained: false,
             })),
             disconnected: AtomicBool::new(false),
+            recv_cache: Mutex::new(None),
+            send_cache: Mutex::new(None),
         }
     }
 
@@ -305,27 +309,39 @@ impl TcpStream {
 
     /// Read up to `size` bytes. A short read is normal and empty bytes mean EOF.
     #[pyo3(signature = (size = 65_536))]
-    fn recv(slf: &Bound<'_, Self>, size: isize) -> PyResult<RecvOp> {
+    fn recv(slf: &Bound<'_, Self>, size: isize) -> PyResult<Py<RecvOp>> {
         let limit = usize::try_from(size)
             .ok()
             .filter(|&size| size > 0)
             .ok_or_else(|| PyValueError::new_err("size must be positive"))?;
-        Ok(RecvOp {
+        let py = slf.py();
+        let active = RecvActive {
             stream: slf.clone().unbind(),
             limit: limit.min(RECV_CAP),
             parked: false,
-        })
+        };
+        let mut cache = lock(&slf.get().recv_cache);
+        if let Some(op) = cache.as_ref()
+            && is_unshared(op)
+        {
+            op.bind(py).borrow_mut().active = Some(active);
+            return Ok(op.clone_ref(py));
+        }
+        let op = Py::new(py, RecvOp { active: Some(active) })?;
+        *cache = Some(op.clone_ref(py));
+        Ok(op)
     }
 
     /// Send every byte of `data` and `parts`. Cancelling may leave a prefix sent.
     #[pyo3(signature = (data, *parts))]
-    fn send_all(slf: &Bound<'_, Self>, data: &Bound<'_, PyAny>, parts: &Bound<'_, PyTuple>) -> PyResult<SendOp> {
+    fn send_all(slf: &Bound<'_, Self>, data: &Bound<'_, PyAny>, parts: &Bound<'_, PyTuple>) -> PyResult<Py<SendOp>> {
         let first = as_bytes(data)?;
         let rest = parts
             .iter()
             .map(|part| as_bytes(&part))
             .collect::<PyResult<Vec<_>>>()?;
-        Ok(SendOp {
+        let py = slf.py();
+        let active = SendActive {
             stream: slf.clone().unbind(),
             send: SendState {
                 first,
@@ -334,7 +350,17 @@ impl TcpStream {
                 offset: 0,
                 parked: false,
             },
-        })
+        };
+        let mut cache = lock(&slf.get().send_cache);
+        if let Some(op) = cache.as_ref()
+            && is_unshared(op)
+        {
+            op.bind(py).borrow_mut().active = Some(active);
+            return Ok(op.clone_ref(py));
+        }
+        let op = Py::new(py, SendOp { active: Some(active) })?;
+        *cache = Some(op.clone_ref(py));
+        Ok(op)
     }
 
     /// Close the socket now. Parked operations fail with EBADF.
@@ -449,27 +475,64 @@ impl SendState {
     }
 }
 
-#[pyclass(module = "tonio._tonio")]
-pub(super) struct RecvOp {
+/// True when the cache holds the only reference, so nobody can still be awaiting the object.
+fn is_unshared<T>(op: &Py<T>) -> bool {
+    // SAFETY: the pointer comes from a live bound object.
+    unsafe { pyo3::ffi::PyUnstable_Object_IsUniquelyReferenced(op.as_ptr()) != 0 }
+}
+
+fn finished() -> PyErr {
+    PyRuntimeError::new_err("cannot reuse an operation that already finished")
+}
+
+struct RecvActive {
     stream: Py<TcpStream>,
     limit: usize,
     parked: bool,
 }
 
+/// One read. A stream keeps its finished `RecvOp` and hands it out again, so the common
+/// case allocates nothing. An operation that is still referenced elsewhere is never reused.
+#[pyclass(module = "tonio._tonio")]
+pub(super) struct RecvOp {
+    active: Option<RecvActive>,
+}
+
 impl RecvOp {
     fn poll(&mut self, py: Python<'_>) -> PyResult<Poll> {
-        let stream = self.stream.get();
+        let Some(active) = self.active.as_mut() else {
+            return Err(finished());
+        };
+        let RecvActive { stream, limit, parked } = active;
+        let stream = stream.get();
+        let limit = *limit;
         // Most reads are small requests, so keep their stack buffer small.
-        let step = if self.limit <= SMALL_RECV {
+        let step = if limit <= SMALL_RECV {
             let mut buf = [MaybeUninit::<u8>::uninit(); SMALL_RECV];
-            stream.recv_step(py, &mut buf[..self.limit], &mut self.parked)?
+            stream.recv_step(py, &mut buf[..limit], parked)
         } else {
             let mut buf = [MaybeUninit::<u8>::uninit(); RECV_CAP];
-            stream.recv_step(py, &mut buf[..self.limit], &mut self.parked)?
+            stream.recv_step(py, &mut buf[..limit], parked)
         };
         match step {
-            Step::Wait(waiter) => Ok(Poll::Wait(waiter.into_any())),
-            Step::Done(data) => Ok(Poll::Ready(data.into_any().unbind())),
+            Ok(Step::Wait(waiter)) => Ok(Poll::Wait(waiter.into_any())),
+            Ok(Step::Done(data)) => {
+                let data = data.into_any().unbind();
+                self.active = None;
+                Ok(Poll::Ready(data))
+            }
+            Err(err) => {
+                self.active = None;
+                Err(err)
+            }
+        }
+    }
+
+    fn abandon(&mut self) {
+        if let Some(active) = self.active.take()
+            && active.parked
+        {
+            active.stream.get().release(false);
         }
     }
 }
@@ -482,9 +545,7 @@ impl AwaitOp for RecvOp {
 
 impl Drop for RecvOp {
     fn drop(&mut self) {
-        if self.parked {
-            self.stream.get().release(false);
-        }
+        self.abandon();
     }
 }
 
@@ -503,36 +564,50 @@ impl RecvOp {
     }
 
     fn throw(&mut self, value: Bound<'_, PyAny>) -> PyResult<()> {
-        if std::mem::take(&mut self.parked) {
-            self.stream.get().release(false);
-        }
+        self.abandon();
         Err(PyErr::from_value(value))
     }
 
     fn close(&mut self) {
-        if std::mem::take(&mut self.parked) {
-            self.stream.get().release(false);
-        }
+        self.abandon();
     }
 }
 
-#[pyclass(module = "tonio._tonio")]
-pub(super) struct SendOp {
+struct SendActive {
     stream: Py<TcpStream>,
     send: SendState,
 }
 
+/// One write, reused like `RecvOp`.
+#[pyclass(module = "tonio._tonio")]
+pub(super) struct SendOp {
+    active: Option<SendActive>,
+}
+
 impl SendOp {
     fn poll(&mut self, py: Python<'_>) -> PyResult<Poll> {
-        match self.stream.get().send_step(py, &mut self.send)? {
-            Step::Wait(waiter) => Ok(Poll::Wait(waiter.into_any())),
-            Step::Done(()) => Ok(Poll::Ready(py.None())),
+        let Some(active) = self.active.as_mut() else {
+            return Err(finished());
+        };
+        let step = active.stream.get().send_step(py, &mut active.send);
+        match step {
+            Ok(Step::Wait(waiter)) => Ok(Poll::Wait(waiter.into_any())),
+            Ok(Step::Done(())) => {
+                self.active = None;
+                Ok(Poll::Ready(py.None()))
+            }
+            Err(err) => {
+                self.active = None;
+                Err(err)
+            }
         }
     }
 
     fn abandon(&mut self) {
-        if std::mem::take(&mut self.send.parked) {
-            self.stream.get().release(true);
+        if let Some(active) = self.active.take()
+            && active.send.parked
+        {
+            active.stream.get().release(true);
         }
     }
 }

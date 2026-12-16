@@ -407,6 +407,30 @@ def test_operations_finish_when_driven_by_hand(run: Run) -> None:
     run(main())
 
 
+def test_held_operations_are_never_recycled(run: Run) -> None:
+    async def main() -> None:
+        async with _listen() as listener, _connect(listener) as (client, server):
+            first, second = server.recv(2), server.recv(2)
+            assert first is not second
+            await client.send_all(b'abcd')
+            assert await first == b'ab'
+            with pytest.raises(RuntimeError, match='already finished'):
+                await first
+            # The finished operation went back to its stream and starts a fresh read.
+            third = server.recv(2)
+            assert await third == b'cd'
+            second.close()
+            held = server.send_all(b'x')
+            again = server.send_all(b'y')
+            assert held is not again
+            await held
+            await again
+            server.close()
+            assert await _read_to_eof(client) == b'xy'
+
+    run(main())
+
+
 def test_many_connections_leave_no_descriptors(run: Run) -> None:
     async def main() -> None:
         baseline = _open_fds()
