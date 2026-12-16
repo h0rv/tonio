@@ -94,6 +94,7 @@ struct PyAsyncGenScope {
 #[derive(Default)]
 struct AsyncScopeState {
     stack: Vec<(Py<Waiter>, Py<Event>)>,
+    prune_at: usize,
     consumed: u8,
     joining: bool,
     cancelled: bool,
@@ -128,14 +129,25 @@ impl PyAsyncGenScope {
         let py = pygen.py();
         let event = Py::new(py, Event::new())?;
         let waiter = Py::new(py, Waiter::new_for_suspension())?;
+        let mut finished: Vec<(Py<Waiter>, Py<Event>)> = Vec::new();
         // Either cancel/exit sees this child, or spawn closes it without scheduling it.
         {
             let mut state = self.state.lock().unwrap();
             if state.consumed > 1 || (self.immediate && state.cancelled) {
                 return Ok(py.None());
             }
+            // A long-lived scope, such as a server, must not keep every finished child.
+            if state.stack.len() >= state.prune_at.max(64) {
+                let (live, done) = std::mem::take(&mut state.stack)
+                    .into_iter()
+                    .partition(|(_, event)| !event.get().is_set());
+                state.stack = live;
+                state.prune_at = state.stack.len() * 2;
+                finished = done;
+            }
             state.stack.push((waiter.clone_ref(py), event.clone_ref(py)));
         }
+        drop(finished);
         match pygen.call1((&event, waiter)) {
             Ok(coro) => Ok(coro.unbind()),
             Err(err) => {
