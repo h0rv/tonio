@@ -1,5 +1,98 @@
 # TonIO
 
+## What this fork adds
+
+This fork keeps TonIO's design and adds four things for network servers. Each one is optional. The measurements below come from one HTTP benchmark server on free-threaded CPython 3.15. We counted the instructions that the server process executes for each request, because timings on a shared machine were too noisy to compare.
+
+### A runtime that uses one thread
+
+`tonio.run(main(), current_thread=True)` polls for I/O and runs every coroutine on the calling thread. It starts no worker threads. Use it when the machine has one CPU core, or when you run one process for each core.
+
+The default runtime with several workers is still the main design. It runs Python code in parallel on several cores, and it needs free-threaded Python for that. With one thread you get no parallel Python code. In return, a coroutine never moves between threads, and the runtime skips the locks that workers need. On the benchmark server the number of context switches for each request fell from about 1.1 to about 0.1.
+
+### TCP streams that run in Rust
+
+`tonio.colored.net.tcp` has a `listen` function, a `TcpListener` and a `TcpStream`. On Linux, `await stream.recv()`, `await stream.send_all(...)` and `await listener.accept()` each call into Rust once. The Rust code tries the system call first. It waits for the socket only when the system call would block.
+
+```python
+from tonio.colored.net.tcp import listen
+
+
+async def echo_once() -> None:
+    (listener,) = await listen(8000, host='127.0.0.1')
+    with await listener.accept() as stream:
+        if data := await stream.recv():
+            await stream.send_all(b'echo: ', data)
+    listener.close()
+```
+
+The older `tonio.colored.net.owned` streams do the same work with several Python coroutines and a lock for each operation. On the benchmark server, the new streams reduced the Python and runtime work for each request by about 40 percent. The same application on uvloop then used about 1 percent fewer instructions than on TonIO, and uvloop used more instructions for a request that writes to the database.
+
+These streams have limits.
+
+- Only Linux has the Rust path. Other systems get the `owned` streams behind the same names.
+- Only the `async` API has an entry point. A generator task cannot use `yield from` on these operations yet.
+- One task can read and one task can write at a time. A second reader or writer raises `RuntimeError`.
+- If you cancel a write, part of the data may already be sent. Close the connection after that.
+
+### An HTTP request head parser
+
+`tonio.http` parses the request line and headers of an HTTP/1.x request with the Rust `httparse` crate, which the `hyper` library also uses. You call it once for each request. It does not call back into Python for each header.
+
+```python
+from tonio.http import HeadParser
+
+parser = HeadParser(['authorization'], max_head=16384, max_content_length=65536)
+
+
+def route(buf: bytes) -> None:
+    head = parser.parse(buf)
+    if head is None:
+        return  # the head is not complete yet, read more bytes
+    (authorization,) = head.headers
+    print(head.method, head.path, head.keep_alive, head.content_length, authorization)
+```
+
+You pass the header names that you need when you create the parser. `parse` returns `None` when the head is not complete. It raises `HeadError`, `HeadTooLarge` or `BodyTooLarge` for a request that it rejects. The parser knows nothing about routes or responses.
+
+We also tried `httptools`, which calls a Python function for each header. On the benchmark server it used 16 percent more instructions than a parser written in plain Python. The single call design in `tonio.http` used about 10 percent fewer.
+
+The parser follows RFC 9112 more closely than a typical parser written by hand. For example, it rejects a header line that is folded over two lines, and it rejects a request with two `Content-Length` headers. It joins repeated headers with a comma. Check these rules against your clients before you switch.
+
+### Scopes that a server can keep open
+
+A scope now releases each child when the child finishes. Before this change, a scope kept every child until the scope exited, so a server that started one child for each connection used more memory with every connection. `Scope.spawn` for a coroutine also runs in Rust now and creates no extra Python objects for each child. A colored scope waits for cancelled children before it exits, so a cancelled child cannot act after the scope is closed.
+
+### epoll and io_uring
+
+The streams above use epoll through the `mio` crate. The branch `experiment/current-thread-uring` adds a second transport that uses io_uring, in `tonio.colored.net.uring`. It has the same listener and stream interface. It needs the runtime with one thread.
+
+With epoll, the kernel reports that a socket is ready and the runtime then makes one system call for each read and each write. With io_uring, the runtime submits reads, writes and accepts to a queue that it shares with the kernel, and it collects the results from a second queue. Many operations then need only one system call.
+
+| | epoll | io_uring |
+| --- | --- | --- |
+| System calls for each request on the benchmark server | about 3.9 | about 0.8 |
+| Instructions for each request, including the kernel | baseline | about 3 percent more |
+| Extra memory | none | about 10 to 15 MB for the queues and buffers |
+| Kernel | any current Linux | Linux 6.1 or newer |
+| Containers | works everywhere | Docker blocks io_uring by default |
+| Testing in this fork | unit tests, stress tests and the benchmark checks in Docker | the same tests, only in a local virtual machine |
+
+We do not know yet which transport uses less CPU time on real hardware. io_uring makes far fewer system calls, and each system call costs time that an instruction count does not show. io_uring also executes slightly more instructions in total. Our timed runs were too noisy to decide. Measure both on your own machine before you choose.
+
+The io_uring transport never falls back to epoll. If io_uring is not available, creating the listener raises `RuntimeError`.
+
+### What this fork does not change
+
+- TonIO is not compatible with `asyncio` futures, tasks or libraries.
+- The generator API still costs less than `async` for switching between tasks. In our small tests, a suspend and resume used about 20 percent fewer instructions with `yield`. On the benchmark server the difference was under 2 percent of a request, because the streams already run in Rust.
+- Free-threaded Python is required. On one core, the runtime with one thread executed the same number of instructions for each request on free-threaded 3.15 as on a build with the GIL, in an experiment that patched the start-up check.
+- The APIs in this section are experimental and can change.
+
+### Known issues
+
+`serve_tcp`, `serve_unix` and `serve_listeners` start their accept loops directly on the runtime, outside the scope that you call them from. Cancelling that scope does not stop the loops or close the listeners, so you must stop them yourself, for example by cancelling the task that runs the server or by ending the run. When a run ends while an accept loop is still going, the loop now fails with `RuntimeError` on its next wait, and a use of a closed registration fails with `OSError` (`EBADF`). Earlier versions kept such a loop spinning and the runtime could not stop. A task that outlives its run, for example through a timer that is still pending, gets the same errors when it wakes in a later run. We have not changed the lifetime of these accept loops, because that would change the public behavior of the server helpers.
+
 ## Experimental Linux TCP batches
 
 `tonio.colored.net.native` adds optional Linux socket operations to the existing TonIO runtime. It does not replace the scheduler or change ordinary TonIO sockets. The extension uses Rust to own accepted TCP sockets, read and write bytes, and collect idle connections through one shot epoll. Protocol handling stays in the caller.

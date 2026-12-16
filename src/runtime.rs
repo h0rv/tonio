@@ -6,6 +6,7 @@ use std::{
     cell::Cell,
     collections::BinaryHeap,
     io::Read,
+    mem::ManuallyDrop,
     sync::{Arc, Condvar, Mutex, atomic},
     thread,
     time::{Duration, Instant},
@@ -41,7 +42,9 @@ const CURRENT_THREAD_BUDGET: usize = 64;
 pub struct RuntimeState {
     buf: Box<[u8]>,
     io: Poll,
-    sig_sock: (socket2::Socket, socket2::Socket),
+    //: Python's socketpair objects own these descriptors. Closing them here as well would close
+    //  whatever descriptor reuses the numbers before Python closes them a second time.
+    sig_sock: (ManuallyDrop<socket2::Socket>, ManuallyDrop<socket2::Socket>),
 }
 
 #[pyclass(frozen, subclass, module = "tonio._tonio")]
@@ -104,7 +107,9 @@ impl Runtime {
             let mut pool = self.io_pool.lock().unwrap();
             for mut io in released.drain(..) {
                 //: only an entry nobody else holds can be handed to another descriptor
-                if pool.len() < IO_POOL_CAP && Arc::get_mut(&mut io).is_some() {
+                let unique = Arc::get_mut(&mut io).is_some();
+                crate::io::iotrace!(RELEASE, &io, unique);
+                if pool.len() < IO_POOL_CAP && unique {
                     pool.push(io);
                 }
             }
@@ -188,6 +193,14 @@ impl Runtime {
                     //        thus safety is guaranteed here.
                     let io = unsafe { &*std::ptr::with_exposed_provenance::<ScheduledIO>(token) };
                     let ready = readiness_from_event(event);
+                    #[cfg(feature = "iotrace")]
+                    {
+                        let live = io.live.load(atomic::Ordering::Acquire);
+                        crate::io::iotrace!(SET_READY, io, ready);
+                        if !live {
+                            crate::io::iotrace!(STALE_EVENT, io, ready);
+                        }
+                    }
                     io.set_readiness(ready);
                     //: wake and schedule work
                     let (reader, writer) = io.wake(ready);
@@ -238,6 +251,8 @@ impl Runtime {
             .load_full()
             .ok_or_else(|| anyhow::anyhow!("runtime is not running"))?;
         let pooled = self.io_pool.lock().unwrap().pop();
+        #[cfg(feature = "iotrace")]
+        let from_pool = pooled.is_some();
         let io = match pooled {
             Some(mut io) => match Arc::get_mut(&mut io) {
                 Some(entry) => {
@@ -260,7 +275,12 @@ impl Runtime {
         #[cfg(windows)]
         let mut source = mio::IoSource::new(unsafe { BorrowedSocket::borrow_raw(fd) });
 
+        #[cfg(feature = "iotrace")]
+        io.live.store(true, atomic::Ordering::Release);
         if let Err(err) = registry.register(&mut source, Token(token), interest) {
+            crate::io::iotrace!(REGISTER_FAIL, &io, 0);
+            #[cfg(feature = "iotrace")]
+            io.live.store(false, atomic::Ordering::Release);
             #[cfg(unix)]
             self.io_table.remove(&io);
             #[cfg(windows)]
@@ -271,6 +291,7 @@ impl Runtime {
         #[cfg(windows)]
         self.io_sources.pin().insert(token, Mutex::new(source));
 
+        crate::io::iotrace!(REGISTER, &io, from_pool);
         Ok(io)
     }
 
@@ -281,7 +302,12 @@ impl Runtime {
         let removed = self.io_table.remove(io);
         #[cfg(windows)]
         let removed = self.io_registrations.pin().remove(&token).cloned();
+        if removed.is_none() {
+            crate::io::iotrace!(DEREG_MISS, io, 0);
+        }
         if let Some(io) = removed {
+            #[cfg(feature = "iotrace")]
+            io.live.store(false, atomic::Ordering::Release);
             #[cfg(unix)]
             if let Some(registry) = self.io_registry.load().as_ref() {
                 _ = registry.deregister(&mut SourceFd(&io.fd));
@@ -297,7 +323,9 @@ impl Runtime {
                 sources.remove(&token);
             }
             //: shutdown any leftofer work
+            crate::io::iotrace!(DEREGISTER, &io, 1);
             let (reader, writer) = io.shutdown();
+            crate::io::iotrace!(SHUTDOWN_DEREG, &io, u8::from(reader.is_some()) | u8::from(writer.is_some()) << 1);
             for wakeup in reader.into_iter().chain(writer) {
                 self.add_wakeup(wakeup);
             }
@@ -389,7 +417,7 @@ impl Runtime {
         &self,
         py: Python,
         registry: &mio::Registry,
-    ) -> anyhow::Result<(socket2::Socket, socket2::Socket)> {
+    ) -> anyhow::Result<(ManuallyDrop<socket2::Socket>, ManuallyDrop<socket2::Socket>)> {
         let fdr: usize = self
             .ssock_r
             .load()
@@ -405,16 +433,16 @@ impl Runtime {
         let socks = unsafe {
             (
                 #[allow(clippy::cast_possible_wrap)]
-                socket2::Socket::from_raw_fd(fdr as i32),
+                ManuallyDrop::new(socket2::Socket::from_raw_fd(fdr as i32)),
                 #[allow(clippy::cast_possible_wrap)]
-                socket2::Socket::from_raw_fd(fdw as i32),
+                ManuallyDrop::new(socket2::Socket::from_raw_fd(fdw as i32)),
             )
         };
         #[cfg(windows)]
         let socks = unsafe {
             (
-                socket2::Socket::from_raw_socket(fdr as RawFd),
-                socket2::Socket::from_raw_socket(fdw as RawFd),
+                ManuallyDrop::new(socket2::Socket::from_raw_socket(fdr as RawFd)),
+                ManuallyDrop::new(socket2::Socket::from_raw_socket(fdw as RawFd)),
             )
         };
 
@@ -451,7 +479,14 @@ impl Runtime {
         {
             self.io_table.for_each(|io| {
                 _ = state.io.registry().deregister(&mut SourceFd(&io.fd));
-                _ = io.shutdown();
+                #[cfg(feature = "iotrace")]
+                io.live.store(false, atomic::Ordering::Release);
+                let (_reader, _writer) = io.stop();
+                crate::io::iotrace!(
+                    SHUTDOWN_CLEANUP,
+                    io,
+                    u8::from(_reader.is_some()) | u8::from(_writer.is_some()) << 1
+                );
             });
             self.io_table.clear();
         }
@@ -464,7 +499,7 @@ impl Runtime {
             }
             sources.clear();
             for (_, io) in &regs {
-                _ = io.shutdown();
+                _ = io.stop();
             }
             self.io_needs_rearm.store(false, atomic::Ordering::Release);
             self.io_pending_rearm.lock().unwrap().clear();
@@ -473,6 +508,7 @@ impl Runtime {
         self.io_needs_release.store(false, atomic::Ordering::Release);
         self.io_pending_release.lock().unwrap().clear();
         self.io_pool.lock().unwrap().clear();
+        crate::io::iotrace!(CLEANUP_DONE);
     }
 
     fn teardown(&self, py: Python, state: &mut RuntimeState, threads_cvar: Arc<(Mutex<usize>, Condvar)>) {
@@ -480,8 +516,10 @@ impl Runtime {
         {
             _ = self.drop_sig_socket(py, state);
         }
+        crate::io::iotrace!(TEARDOWN);
         self.cleanup_io(state);
         self.stop_threads(py, threads_cvar);
+        crate::io::iotrace!(WORKERS_STOPPED);
         self.work_schedule.swap(None);
         self.waker.swap(None);
         self.io_registry.swap(None);
@@ -849,6 +887,7 @@ impl Runtime {
             sig_sock,
         };
 
+        crate::io::iotrace!(RUN_START);
         rself.io_registry.swap(Some(Arc::new(registry)));
         rself.waker.swap(Some(Arc::new(waker)));
         #[cfg(target_os = "linux")]

@@ -54,12 +54,29 @@ impl Socket {
         self.io.arm_w(py, timeout)
     }
 
+    fn _io_begin_r(&self) {
+        self.io.begin_r();
+    }
+
+    fn _io_begin_w(&self) {
+        self.io.begin_w();
+    }
+
     fn _io_clear_r(&self) {
         self.io.clear_r();
     }
 
     fn _io_clear_w(&self) {
         self.io.clear_w();
+    }
+
+    #[cfg(feature = "iotrace")]
+    fn _io_state(&self) -> (usize, u64, bool, i64) {
+        self.io.state()
+    }
+
+    fn _io_is_shutdown(&self) -> bool {
+        self.io.is_shutdown()
     }
 
     fn _io_close(&self, py: Python) {
