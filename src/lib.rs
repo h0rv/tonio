@@ -26,6 +26,8 @@ mod scope;
 mod sig;
 mod sync;
 mod time;
+#[cfg(target_os = "linux")]
+mod uring;
 mod work;
 
 static RUNTIME: pyo3::sync::PyOnceLock<Py<runtime::Runtime>> = pyo3::sync::PyOnceLock::new();
@@ -104,6 +106,8 @@ fn _tonio(module: &Bound<PyModule>) -> PyResult<()> {
     runtime::init_pymodule(module)?;
     scope::init_pymodule(module)?;
     sync::init_pymodule(module)?;
+    #[cfg(target_os = "linux")]
+    uring::init_pymodule(module)?;
 
     Ok(())
 }

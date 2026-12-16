@@ -1,0 +1,536 @@
+//! The wait step of a loop turn and the completion handlers. Handlers take short borrows of
+//! the ring state and never hold one across a call into Python.
+use super::*;
+use raw::enter_raw;
+
+/// Run `f` on the ring state. Only the driver calls this, and never from inside another
+/// `inner` call, so the borrow cannot fail.
+fn inner<R>(f: impl FnOnce(&mut Inner) -> R) -> R {
+    RING.with(|cell| {
+        let mut guard = cell.try_borrow_mut().expect("io_uring state borrowed twice");
+        f(guard.as_mut().expect("io_uring state missing"))
+    })
+}
+
+fn report(py: Python<'_>, err: PyErr) {
+    inner(|r| r.stats.callback_errors += 1);
+    err.print(py);
+}
+
+fn drain_graveyard() {
+    let dead = inner(|r| std::mem::take(&mut r.graveyard));
+    drop(dead);
+}
+
+fn call_one(py: Python<'_>, f: &Py<PyAny>, arg: *mut ffi::PyObject) -> PyResult<()> {
+    // SAFETY: both pointers are live objects. The call borrows them and returns a new reference.
+    unsafe {
+        let res = ffi::PyObject_CallOneArg(f.as_ptr(), arg);
+        if res.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        ffi::Py_DECREF(res);
+    }
+    Ok(())
+}
+
+/// One loop-turn wait. Submits everything queued, waits for completions up to `timeout`
+/// (`None` waits without limit), runs their handlers and reports whether the runtime's
+/// epoll descriptor needs a nonblocking drain.
+pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool> {
+    let delivered = deliver_notes(py);
+    struct Prep {
+        fd: RawFd,
+        to_submit: u32,
+        min_complete: u32,
+        ns: Option<u64>,
+    }
+    let prep = inner(|r| {
+        if let Some(t) = r.accept_retry_at
+            && Instant::now() >= t
+        {
+            r.accept_retry_at = None;
+            r.sync_accepts();
+        }
+        if !r.mio_armed {
+            r.arm_mio();
+        }
+        r.refill_from_backlog();
+        r.raw.publish();
+        let overflowed = r.raw.cq_overflowed();
+        if overflowed {
+            r.stats.overflow_turns += 1;
+        }
+        let busy = delivered
+            || timeout == Some(Duration::ZERO)
+            || r.raw.cq_ready()
+            || r.mio_pending
+            || !r.backlog.is_empty()
+            || !r.starved.is_empty()
+            || overflowed;
+        let limit = match (timeout, r.timeout()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        r.stats.enters += 1;
+        Prep {
+            fd: r.raw.fd,
+            to_submit: r.raw.pending(),
+            min_complete: if busy { 0 } else { r.cfg.wait_min },
+            ns: if busy { None } else { limit.map(|d| d.as_nanos().max(1) as u64) },
+        }
+    });
+    let result = if prep.min_complete > 0 {
+        inner(|r| r.stats.blocking_enters += 1);
+        py.detach(|| enter_raw(prep.fd, prep.to_submit, prep.min_complete, prep.ns))
+    } else {
+        enter_raw(prep.fd, prep.to_submit, 0, None)
+    };
+    if let Err(err) = &result {
+        match err.raw_os_error() {
+            Some(libc::EINTR | libc::ETIME | libc::EBUSY | libc::EAGAIN) => {}
+            _ => return result.map(|()| false),
+        }
+    }
+
+    let budget = inner(|r| r.cfg.cqe_budget);
+    let mut handled = 0usize;
+    let mut batch = [Cqe {
+        user_data: 0,
+        res: 0,
+        flags: 0,
+    }; 256];
+    while handled < budget {
+        let n = inner(|r| {
+            let mut n = 0;
+            while n < batch.len() {
+                match r.raw.peek() {
+                    Some(c) => {
+                        batch[n] = c;
+                        n += 1;
+                    }
+                    None => break,
+                }
+            }
+            r.raw.release_cq();
+            r.stats.cqes += n as u64;
+            n
+        });
+        if n == 0 {
+            break;
+        }
+        handled += n;
+        for cqe in &batch[..n] {
+            dispatch(py, *cqe);
+        }
+        inner(|r| r.bufs.publish());
+    }
+    inner(|r| {
+        r.bufs.publish();
+        //: bounded so that a burst cannot dry the buffers again
+        let take = r.starved.len().min(r.bufs.count() as usize / 2);
+        let again: Vec<_> = r.starved.drain(..take).collect();
+        for (slot, gn) in again {
+            if r.conns[slot as usize].gn & 0xFF_FFFF == gn {
+                r.arm_recv(slot);
+            }
+        }
+    });
+    deliver_notes(py);
+    drain_graveyard();
+    Ok(inner(|r| std::mem::take(&mut r.mio_pending)))
+}
+
+/// The runtime read fewer events than its buffer holds, or exactly as many.
+pub(crate) fn mio_more(more: bool) {
+    inner(|r| r.mio_pending |= more);
+}
+
+fn dispatch(py: Python<'_>, cqe: Cqe) {
+    let op = cqe.user_data >> 56;
+    let slot = cqe.user_data as u32;
+    let gn = (cqe.user_data >> 32) as u32 & 0xFF_FFFF;
+    match op {
+        T_RECV => recv_done(py, cqe, slot, gn),
+        T_SEND => send_done(cqe, slot, gn),
+        T_ACCEPT => accept_done(py, cqe, slot),
+        T_CLOSE | T_SHUTDOWN | T_CANCEL => inner(|r| {
+            r.stats.cq_other += 1;
+            if slot as usize >= r.conns.len() || !r.conn_live(slot, gn) {
+                return;
+            }
+            let c = &mut r.conns[slot as usize];
+            c.inflight -= 1;
+            // Any close result ends the descriptor's life, except a chain cancelled by a
+            // failed send, which the send handler re-issues.
+            if op == T_CLOSE && cqe.res != -libc::ECANCELED {
+                c.fd_closed = true;
+            }
+            r.maybe_free(slot);
+        }),
+        T_MIO => inner(|r| {
+            r.stats.mio_wakes += 1;
+            if cqe.flags & CQE_F_MORE == 0 {
+                r.mio_armed = false;
+            }
+            r.mio_pending = true;
+        }),
+        _ => {}
+    }
+}
+
+enum Step {
+    Skip,
+    Data(*const u8, usize, u16),
+    Eof,
+    Lost(i32),
+}
+
+fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32) {
+    let more = cqe.flags & CQE_F_MORE != 0;
+    let bid = (cqe.flags & CQE_F_BUFFER != 0).then_some((cqe.flags >> 16) as u16);
+    let res = cqe.res;
+    let step = inner(|r| {
+        r.stats.cq_recv += 1;
+        if !r.conn_live(slot, gn) {
+            if let Some(b) = bid {
+                r.bufs.add(b);
+            }
+            return Step::Skip;
+        }
+        let c = &mut r.conns[slot as usize];
+        if !more {
+            c.recv_armed = false;
+            c.cancel_sent = false;
+            c.inflight -= 1;
+        }
+        let live = !c.dead && !c.closing;
+        let paused = c.paused;
+        if res > 0 {
+            let Some(b) = bid else { return Step::Skip };
+            if live {
+                return Step::Data(r.bufs.get(b, res as usize), res as usize, b);
+            }
+            r.bufs.add(b);
+            return Step::Skip;
+        }
+        if let Some(b) = bid {
+            r.bufs.add(b);
+        }
+        if res == 0 {
+            if live {
+                c.eof = true;
+                return Step::Eof;
+            }
+            return Step::Skip;
+        }
+        match -res {
+            libc::ENOBUFS => {
+                r.stats.enobufs += 1;
+                if live && !paused {
+                    r.starved.push((slot, gn));
+                }
+                Step::Skip
+            }
+            libc::ECANCELED => Step::Skip,
+            e if live => Step::Lost(e),
+            _ => Step::Skip,
+        }
+    });
+    match step {
+        Step::Skip => {}
+        Step::Data(ptr, len, bid) => {
+            // SAFETY: the kernel filled len bytes and the buffer is not handed back yet.
+            let bytes = PyBytes::new(py, unsafe { std::slice::from_raw_parts(ptr, len) });
+            inner(|r| r.bufs.add(bid));
+            let f = inner(|r| r.conns[slot as usize].data_fn.as_ref().map(|f| f.clone_ref(py)));
+            if let Some(f) = f
+                && let Err(err) = call_one(py, &f, bytes.as_ptr())
+            {
+                report(py, err);
+                inner(|r| r.lose(slot, None));
+            }
+        }
+        Step::Eof => {
+            let keep = eof_received(py, slot, gn);
+            if !keep {
+                inner(|r| {
+                    if r.conn_live(slot, gn) {
+                        r.close_after_flush(slot);
+                    }
+                });
+            }
+        }
+        Step::Lost(e) => inner(|r| r.lose(slot, Some(e))),
+    }
+    inner(|r| {
+        if r.conn_live(slot, gn) {
+            if !more && (res > 0 || res == -libc::ECANCELED) {
+                r.arm_recv(slot);
+            }
+            r.maybe_free(slot);
+        }
+    });
+}
+
+/// Returns true if the protocol wants to keep the half-closed connection.
+fn eof_received(py: Python<'_>, slot: u32, gn: u32) -> bool {
+    let proto = inner(|r| r.conn_live(slot, gn).then(|| r.conns[slot as usize].proto.as_ref().map(|p| p.clone_ref(py))).flatten());
+    let Some(proto) = proto else { return false };
+    let Ok(method) = proto.bind(py).getattr("eof_received") else {
+        return false;
+    };
+    match method.call0() {
+        Ok(v) => v.is_truthy().unwrap_or(false),
+        Err(err) => {
+            report(py, err);
+            inner(|r| r.lose(slot, None));
+            true
+        }
+    }
+}
+
+fn send_done(cqe: Cqe, slot: u32, gn: u32) {
+    inner(|r| {
+        r.stats.cq_send += 1;
+        if !r.conn_live(slot, gn) {
+            return;
+        }
+        let res = cqe.res;
+        let c = &mut r.conns[slot as usize];
+        c.sending = false;
+        c.inflight -= 1;
+        if c.dead {
+            if let Some(b) = c.q.pop_front() {
+                r.graveyard.push(b.into_any());
+            }
+            r.maybe_free(slot);
+            return;
+        }
+        if res <= 0 {
+            // A failed send cancels what was linked behind it.
+            c.chain_sent = false;
+            r.lose(slot, Some(if res < 0 { -res } else { libc::EPIPE }));
+            r.maybe_free(slot);
+            return;
+        }
+        c.off += res as usize;
+        // SAFETY: the front of the queue is a live bytes object.
+        let front = unsafe { ffi::PyBytes_Size(c.q.front().expect("send without data").as_ptr()) as usize };
+        if c.off >= front {
+            c.off = 0;
+            c.qbytes -= front;
+            if let Some(b) = c.q.pop_front() {
+                r.graveyard.push(b.into_any());
+            }
+        } else {
+            r.stats.send_short += 1;
+            c.chain_sent = false;
+        }
+        let c = &mut r.conns[slot as usize];
+        if c.paused_writes && c.qbytes <= r.cfg.low_water {
+            c.paused_writes = false;
+            let gn = c.gn;
+            r.notes.push((slot, gn, Note::ResumeWriting));
+        }
+        if !c.q.is_empty() {
+            r.pump_send(slot);
+        } else if c.closing {
+            r.finish_graceful(slot);
+        }
+        r.maybe_free(slot);
+    });
+}
+
+fn accept_done(py: Python<'_>, cqe: Cqe, li: u32) {
+    let more = cqe.flags & CQE_F_MORE != 0;
+    let res = cqe.res;
+    let fd = inner(|r| {
+        r.stats.cq_accept += 1;
+        let l = &mut r.listeners[li as usize];
+        if !more {
+            l.inflight -= 1;
+            l.cancel_sent = false;
+        }
+        let mut accepted = None;
+        if res >= 0 {
+            accepted = Some(res);
+        } else {
+            match -res {
+                libc::ECANCELED | libc::ECONNABORTED | libc::EINTR | libc::EAGAIN => {}
+                _ => {
+                    //: out of descriptors or memory, or something unexpected: try again later
+                    r.stats.accept_errors += 1;
+                    r.accept_retry_at = Some(Instant::now() + RETRY_ACCEPT_AFTER);
+                }
+            }
+        }
+        if !more {
+            r.sync_accepts();
+        }
+        accepted
+    });
+    if let Some(fd) = fd {
+        new_connection(py, li, fd);
+    }
+}
+
+fn new_connection(py: Python<'_>, li: u32, fd: RawFd) {
+    let made = inner(|r| {
+        let Some(slot) = r.next_slot() else {
+            //: the spare slots are gone: this is the one case where a client is reset
+            r.stats.rejected += 1;
+            return None;
+        };
+        r.stats.accepted += 1;
+        let c = &mut r.conns[slot as usize];
+        c.used = true;
+        c.fd = fd;
+        let gn = c.gn;
+        r.open += 1;
+        r.stats.peak_open = r.stats.peak_open.max(r.open as u64);
+        if r.open >= r.cfg.max_connections && !r.accept_paused {
+            r.accept_paused = true;
+            r.stats.accept_pauses += 1;
+            r.sync_accepts();
+        }
+        Some((slot, gn, r.listeners[li as usize].factory.clone_ref(py)))
+    });
+    let Some((slot, gn, factory)) = made else {
+        // SAFETY: fd is a socket this call owns.
+        unsafe { libc::close(fd) };
+        return;
+    };
+    let transport = match Py::new(py, Transport { slot, gn }) {
+        Ok(t) => t,
+        Err(err) => {
+            report(py, err);
+            abandon(slot);
+            return;
+        }
+    };
+    let proto = (|| {
+        let proto = factory.bind(py).call1((&transport,))?;
+        let data_fn = proto.getattr("data_received")?;
+        Ok::<_, PyErr>((proto.unbind(), data_fn.unbind()))
+    })();
+    match proto {
+        Ok((proto, data_fn)) => inner(|r| {
+            let c = &mut r.conns[slot as usize];
+            c.proto = Some(proto);
+            c.data_fn = Some(data_fn);
+            c.transport = Some(transport);
+            r.arm_recv(slot);
+        }),
+        Err(err) => {
+            report(py, err);
+            abandon(slot);
+        }
+    }
+}
+
+/// Close a connection whose protocol never existed.
+fn abandon(slot: u32) {
+    inner(|r| {
+        let c = &mut r.conns[slot as usize];
+        c.lost_queued = true;
+        c.lost_done = true;
+        c.dead = true;
+        c.closing = true;
+        r.start_close_chain(slot);
+    });
+}
+
+/// Deliver queued `connection_lost`, `pause_writing` and `resume_writing` calls. They run
+/// at turn boundaries, never inside the call that caused them.
+fn deliver_notes(py: Python<'_>) -> bool {
+    let mut any = false;
+    loop {
+        let notes = inner(|r| std::mem::take(&mut r.notes));
+        if notes.is_empty() {
+            return any;
+        }
+        any = true;
+        for (slot, gn, note) in notes {
+            let proto = inner(|r| r.conn_live(slot, gn).then(|| r.conns[slot as usize].proto.as_ref().map(|p| p.clone_ref(py))).flatten());
+            if let Some(proto) = &proto {
+                let bound = proto.bind(py);
+                let result = match &note {
+                    Note::Lost(errno) => match bound.getattr("connection_lost") {
+                        Ok(f) => {
+                            let arg = match errno {
+                                None => py.None(),
+                                Some(e) => PyErr::from(io::Error::from_raw_os_error(*e)).value(py).clone().into_any().unbind(),
+                            };
+                            f.call1((arg,)).map(drop)
+                        }
+                        Err(_) => Ok(()),
+                    },
+                    Note::PauseWriting => optional(bound, "pause_writing"),
+                    Note::ResumeWriting => optional(bound, "resume_writing"),
+                };
+                if let Err(err) = result {
+                    report(py, err);
+                }
+            }
+            if matches!(note, Note::Lost(_)) {
+                inner(|r| {
+                    if r.conn_live(slot, gn) {
+                        r.conns[slot as usize].lost_done = true;
+                        r.maybe_free(slot);
+                    }
+                });
+            }
+        }
+        drain_graveyard();
+    }
+}
+
+fn optional(proto: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
+    match proto.getattr(name) {
+        Ok(f) => f.call0().map(drop),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Close every connection and listener, wait for the kernel to return every entry, and
+/// release the ring. Runs on the owner thread when the runtime stops or the user closes it.
+pub(crate) fn shutdown(py: Python<'_>) {
+    if !active() {
+        return;
+    }
+    inner(|r| {
+        for l in &mut r.listeners {
+            l.closed = true;
+        }
+        r.accept_paused = true;
+        r.sync_accepts();
+        for slot in 0..r.conns.len() as u32 {
+            if r.conns[slot as usize].used {
+                r.lose(slot, None);
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let done = inner(|r| r.open == 0 && r.listeners.iter().all(|l| l.inflight == 0));
+        if done || Instant::now() >= deadline {
+            break;
+        }
+        if wait(py, Some(Duration::from_millis(20))).is_err() {
+            break;
+        }
+    }
+    //: anything still open after the deadline is closed directly
+    inner(|r| {
+        for c in &r.conns {
+            if c.used && !c.fd_closed {
+                // SAFETY: the descriptor belongs to this ring and is closed once here.
+                unsafe { libc::close(c.fd) };
+            }
+        }
+    });
+    ACTIVE.with(|a| a.set(false));
+    let taken = RING.with(|cell| cell.borrow_mut().take());
+    drop(taken);
+}

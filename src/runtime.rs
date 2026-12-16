@@ -73,6 +73,8 @@ pub struct Runtime {
     ssock_w: arc_swap::ArcSwap<Py<PyAny>>,
     threads_cb: usize,
     use_pyctx: bool,
+    //: the epoll descriptor of the running poller, or -1
+    io_fd: atomic::AtomicI32,
 }
 
 impl Runtime {
@@ -131,6 +133,28 @@ impl Runtime {
             sched_time.map(Duration::from_micros)
         };
         //: a zero timeout never blocks, thus there is no reason to release the thread state
+        #[cfg(target_os = "linux")]
+        let poll_result = if crate::uring::active() {
+            //: the ring waits for completions, timers and, through a poll on the epoll
+            //  descriptor, for wakeups. The epoll descriptor is read only when it fired.
+            match crate::uring::wait(py, timeout) {
+                Ok(true) => {
+                    let result = state.io.poll(events, Some(Duration::ZERO));
+                    crate::uring::mio_more(events.iter().count() >= 128);
+                    result
+                }
+                Ok(false) => {
+                    events.clear();
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        } else if timeout == Some(Duration::ZERO) {
+            state.io.poll(events, timeout)
+        } else {
+            py.detach(|| state.io.poll(events, timeout))
+        };
+        #[cfg(not(target_os = "linux"))]
         let poll_result = if timeout == Some(Duration::ZERO) {
             state.io.poll(events, timeout)
         } else {
@@ -542,11 +566,20 @@ impl Runtime {
             Ok(())
         });
 
+        #[cfg(target_os = "linux")]
+        crate::uring::shutdown(py);
         //: drop queued handles while the thread state is still attached
         while worker.pop().is_some() {}
         LOCAL_WORKER.with(|c| c.set(std::ptr::null()));
         rself.teardown(py, state, Arc::new((Mutex::new(0), Condvar::new())));
         result
+    }
+
+    /// The epoll descriptor, if the calling thread is this runtime's current-thread loop.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn current_thread_io_fd(&self) -> Option<std::os::fd::RawFd> {
+        let fd = self.io_fd.load(atomic::Ordering::Acquire);
+        (self.threads_cb == 0 && fd >= 0 && !LOCAL_WORKER.with(Cell::get).is_null()).then_some(fd)
     }
 
     #[inline(always)]
@@ -608,6 +641,7 @@ impl Runtime {
             ssock_w: arc_swap::ArcSwap::new(py.None().into()),
             threads_cb: threads,
             use_pyctx: context,
+            io_fd: atomic::AtomicI32::new(-1),
         }
     }
 
@@ -758,6 +792,10 @@ impl Runtime {
 
         rself.io_registry.swap(Some(Arc::new(registry)));
         rself.waker.swap(Some(Arc::new(waker)));
+        #[cfg(target_os = "linux")]
+        rself
+            .io_fd
+            .store(std::os::fd::AsRawFd::as_raw_fd(&state.io), atomic::Ordering::Release);
 
         if rself.threads_cb == 0 {
             return Self::run_current_thread(&pyself, py, &mut state, &mut events);

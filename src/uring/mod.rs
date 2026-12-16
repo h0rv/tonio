@@ -1,0 +1,516 @@
+//! A completion-based io_uring transport for the current-thread runtime.
+//!
+//! The runtime thread owns one ring. A loop turn runs ready coroutines, then makes one
+//! `io_uring_enter` that submits every queued entry and waits for completions. Sends, closes
+//! and re-arms are queued while Python runs and leave together in that call. The same call
+//! also waits for timers (through its timeout argument) and for wakeups from other threads
+//! and signals (through a multishot poll on the runtime's epoll descriptor), so the thread
+//! blocks nowhere else.
+//!
+//! The Python side is a callback protocol in the style of asyncio's `Protocol`, because
+//! completion events map to callbacks without a coroutine per connection.
+//!
+//! Design notes, with the sources they come from. The $12 server challenge is MIT licensed
+//! (Copyright (c) 2026 arjaythedev and the challenge contributors).
+//! * Multishot receive with a provided buffer ring, the ENOBUFS re-arm list bounded to half
+//!   the buffers per turn, and the user data layout of op, generation and slot come from the
+//!   PyPy submission (python-pypy-iouring-kiwamizamurai, PR 284).
+//! * Ring flags (`SINGLE_ISSUER`, `DEFER_TASKRUN`, `SUBMIT_ALL`, large `CQSIZE`), the shutdown
+//!   followed by close, the Ubuntu 6.8 buffer ring registration workaround and the rule that a
+//!   burst may not re-arm every receive at once come from the Rust submission
+//!   (rust-iouring-kensac, PR 264). The kernel keeps a socket alive while a request holds it,
+//!   so a close has to end the receive first.
+//! * Both stop accepting well before the descriptor table fills. This file does the same
+//!   with a hard cap and a resume gap, and keeps spare slots for accepts already in flight.
+//!
+//! Every submitted entry posts exactly one completion, apart from multishot entries, which
+//! post several and one last without the MORE flag. A connection slot is reused only when
+//! all of its entries have completed, so a late completion can never reach a new owner.
+#![allow(clippy::too_many_arguments)]
+
+mod raw;
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    io,
+    os::fd::RawFd,
+    time::{Duration, Instant},
+};
+
+use pyo3::{
+    exceptions::{PyOSError, PyRuntimeError, PyValueError},
+    ffi,
+    prelude::*,
+    types::{PyBytes, PyDict, PyList},
+};
+use raw::{
+    ACCEPT_MULTISHOT, BufRing, CQE_F_BUFFER, CQE_F_MORE, Cqe, OP_ACCEPT, OP_ASYNC_CANCEL, OP_CLOSE, OP_POLL_ADD, OP_RECV,
+    OP_SEND, OP_SHUTDOWN, Options, POLL_ADD_MULTI, RECV_MULTISHOT, Raw, SQE_BUFFER_SELECT, SQE_IO_HARDLINK, SQE_IO_LINK,
+    Sqe,
+};
+
+const T_ACCEPT: u64 = 1;
+const T_RECV: u64 = 2;
+const T_SEND: u64 = 3;
+const T_SHUTDOWN: u64 = 4;
+const T_CLOSE: u64 = 5;
+const T_CANCEL: u64 = 6;
+const T_MIO: u64 = 7;
+const BGID: u16 = 1;
+const RETRY_ACCEPT_AFTER: Duration = Duration::from_millis(50);
+
+#[inline]
+fn tag(op: u64, gn: u32, slot: u32) -> u64 {
+    op << 56 | (gn as u64 & 0xFF_FFFF) << 32 | slot as u64
+}
+
+#[derive(Clone)]
+struct Config {
+    multishot: bool,
+    max_connections: u32,
+    accept_depth: u32,
+    resume_gap: u32,
+    high_water: usize,
+    low_water: usize,
+    cqe_budget: usize,
+    wait_min: u32,
+}
+
+#[derive(Default, Clone)]
+struct Stats {
+    enters: u64,
+    blocking_enters: u64,
+    sqes: u64,
+    cqes: u64,
+    cq_accept: u64,
+    cq_recv: u64,
+    cq_send: u64,
+    cq_other: u64,
+    accepted: u64,
+    rejected: u64,
+    closed: u64,
+    enobufs: u64,
+    send_short: u64,
+    overflow_turns: u64,
+    backlog_pushes: u64,
+    accept_pauses: u64,
+    accept_errors: u64,
+    peak_open: u64,
+    mio_wakes: u64,
+    callback_errors: u64,
+}
+
+struct Listener {
+    fd: RawFd,
+    _sock: Py<PyAny>,
+    factory: Py<PyAny>,
+    wanted: bool,
+    closed: bool,
+    inflight: u32,
+    cancel_sent: bool,
+}
+
+#[derive(Default)]
+struct Conn {
+    used: bool,
+    fd: RawFd,
+    gn: u32,
+    //: kernel entries that have not completed yet
+    inflight: u16,
+    recv_armed: bool,
+    cancel_sent: bool,
+    paused: bool,
+    eof: bool,
+    closing: bool,
+    dead: bool,
+    lost_queued: bool,
+    lost_done: bool,
+    chain_sent: bool,
+    shutdown_sent: bool,
+    fd_closed: bool,
+    sending: bool,
+    paused_writes: bool,
+    off: usize,
+    qbytes: usize,
+    q: VecDeque<Py<PyBytes>>,
+    proto: Option<Py<PyAny>>,
+    data_fn: Option<Py<PyAny>>,
+    transport: Option<Py<Transport>>,
+}
+
+enum Note {
+    Lost(Option<i32>),
+    PauseWriting,
+    ResumeWriting,
+}
+
+//: at most three linked entries are ever submitted together
+struct Group {
+    n: u8,
+    e: [Sqe; 3],
+}
+
+struct Inner {
+    // Field order matters: the ring closes before the buffers it points into unmap.
+    raw: Raw,
+    bufs: BufRing,
+    cfg: Config,
+    mio_fd: RawFd,
+    mio_armed: bool,
+    mio_pending: bool,
+    conns: Vec<Conn>,
+    free: Vec<u32>,
+    open: u32,
+    listeners: Vec<Listener>,
+    accept_paused: bool,
+    accept_retry_at: Option<Instant>,
+    backlog: VecDeque<Group>,
+    starved: Vec<(u32, u32)>,
+    notes: Vec<(u32, u32, Note)>,
+    graveyard: Vec<Py<PyAny>>,
+    stats: Stats,
+}
+
+thread_local! {
+    static RING: RefCell<Option<Box<Inner>>> = const { RefCell::new(None) };
+    static ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+pub(crate) fn active() -> bool {
+    ACTIVE.with(Cell::get)
+}
+
+fn not_here() -> PyErr {
+    PyRuntimeError::new_err("the io_uring transport is only usable on the thread that created it")
+}
+
+fn with<R>(f: impl FnOnce(&mut Inner) -> R) -> PyResult<R> {
+    RING.with(|cell| {
+        let mut guard = cell
+            .try_borrow_mut()
+            .map_err(|_| PyRuntimeError::new_err("re-entrant io_uring transport call"))?;
+        match guard.as_mut() {
+            Some(inner) => Ok(f(inner)),
+            None => Err(not_here()),
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// State transitions. Nothing in this impl calls Python.
+// ---------------------------------------------------------------------------------------
+
+impl Inner {
+    fn sqe(&mut self, e: Sqe) {
+        self.push_group(&[e]);
+    }
+
+    fn push_group(&mut self, entries: &[Sqe]) {
+        self.stats.sqes += entries.len() as u64;
+        if self.backlog.is_empty() && self.raw.room() as usize >= entries.len() {
+            for e in entries {
+                self.raw.push(*e);
+            }
+        } else {
+            //: a linked chain must not be split, and order must hold, so wait in software
+            self.stats.backlog_pushes += 1;
+            let mut g = Group {
+                n: entries.len() as u8,
+                e: [Sqe::default(); 3],
+            };
+            g.e[..entries.len()].copy_from_slice(entries);
+            self.backlog.push_back(g);
+        }
+    }
+
+    fn refill_from_backlog(&mut self) {
+        while let Some(g) = self.backlog.front() {
+            if (self.raw.room() as usize) < g.n as usize {
+                break;
+            }
+            let g = self.backlog.pop_front().unwrap();
+            for e in &g.e[..g.n as usize] {
+                self.raw.push(*e);
+            }
+        }
+    }
+
+    fn conn_live(&self, slot: u32, gn: u32) -> bool {
+        self.conns
+            .get(slot as usize)
+            .is_some_and(|c| c.used && c.gn & 0xFF_FFFF == gn & 0xFF_FFFF)
+    }
+
+    fn arm_mio(&mut self) {
+        self.mio_armed = true;
+        self.sqe(Sqe {
+            opcode: OP_POLL_ADD,
+            fd: self.mio_fd,
+            op_flags: libc::POLLIN as u32,
+            len: POLL_ADD_MULTI,
+            user_data: tag(T_MIO, 0, 0),
+            ..Default::default()
+        });
+    }
+
+    fn arm_recv(&mut self, slot: u32) {
+        let multishot = self.cfg.multishot;
+        let c = &mut self.conns[slot as usize];
+        if !c.used || c.recv_armed || c.paused || c.closing || c.dead || c.eof {
+            return;
+        }
+        c.recv_armed = true;
+        c.inflight += 1;
+        let e = Sqe {
+            opcode: OP_RECV,
+            flags: SQE_BUFFER_SELECT,
+            ioprio: if multishot { RECV_MULTISHOT } else { 0 },
+            fd: c.fd,
+            user_data: tag(T_RECV, c.gn, slot),
+            buf_group: BGID,
+            ..Default::default()
+        };
+        self.sqe(e);
+    }
+
+    /// Queue the next piece of the send queue. A closing connection whose last piece goes
+    /// out is chained to its shutdown and close, which saves a loop turn.
+    fn pump_send(&mut self, slot: u32) {
+        let c = &mut self.conns[slot as usize];
+        if !c.used || c.sending || c.dead {
+            return;
+        }
+        let Some(front) = c.q.front() else { return };
+        let bytes = front.as_ptr();
+        // SAFETY: the Python bytes object is kept alive by the queue until its completion.
+        let (ptr, len) = unsafe { (ffi::PyBytes_AsString(bytes) as u64, ffi::PyBytes_Size(bytes) as usize) };
+        let (addr, n) = (ptr + c.off as u64, len - c.off);
+        let link = c.closing && c.q.len() == 1 && !c.chain_sent;
+        c.sending = true;
+        c.inflight += 1;
+        let (fd, gn) = (c.fd, c.gn);
+        let mut send = Sqe {
+            opcode: OP_SEND,
+            fd,
+            addr,
+            len: n as u32,
+            op_flags: (libc::MSG_NOSIGNAL | libc::MSG_WAITALL) as u32,
+            user_data: tag(T_SEND, gn, slot),
+            ..Default::default()
+        };
+        if !link {
+            self.sqe(send);
+            return;
+        }
+        send.flags = SQE_IO_LINK;
+        let c = &mut self.conns[slot as usize];
+        c.chain_sent = true;
+        let shut = c.recv_armed;
+        c.inflight += 1 + u16::from(shut);
+        let close = Sqe {
+            opcode: OP_CLOSE,
+            fd,
+            user_data: tag(T_CLOSE, gn, slot),
+            ..Default::default()
+        };
+        if shut {
+            let shutdown = Sqe {
+                opcode: OP_SHUTDOWN,
+                flags: SQE_IO_HARDLINK,
+                fd,
+                len: libc::SHUT_RDWR as u32,
+                user_data: tag(T_SHUTDOWN, gn, slot),
+                ..Default::default()
+            };
+            self.push_group(&[send, shutdown, close]);
+        } else {
+            self.push_group(&[send, close]);
+        }
+    }
+
+    /// Submit the shutdown and close of a connection with nothing left to send.
+    fn start_close_chain(&mut self, slot: u32) {
+        let c = &mut self.conns[slot as usize];
+        if !c.used || c.chain_sent {
+            return;
+        }
+        c.chain_sent = true;
+        let (fd, gn) = (c.fd, c.gn);
+        let shut = c.recv_armed || c.sending;
+        c.inflight += 1 + u16::from(shut);
+        let close = Sqe {
+            opcode: OP_CLOSE,
+            fd,
+            user_data: tag(T_CLOSE, gn, slot),
+            ..Default::default()
+        };
+        if shut {
+            let shutdown = Sqe {
+                opcode: OP_SHUTDOWN,
+                flags: SQE_IO_HARDLINK,
+                fd,
+                len: libc::SHUT_RDWR as u32,
+                user_data: tag(T_SHUTDOWN, gn, slot),
+                ..Default::default()
+            };
+            self.push_group(&[shutdown, close]);
+        } else {
+            self.push_group(&[close]);
+        }
+    }
+
+    /// Mark the connection finished and queue the `connection_lost` callback.
+    fn lose(&mut self, slot: u32, errno: Option<i32>) {
+        let c = &mut self.conns[slot as usize];
+        if !c.used || c.dead {
+            return;
+        }
+        c.dead = true;
+        c.closing = true;
+        // The piece in flight must stay alive until its completion.
+        let keep = usize::from(c.sending);
+        while c.q.len() > keep {
+            if let Some(b) = c.q.pop_back() {
+                self.graveyard.push(b.into_any());
+            }
+        }
+        c.qbytes = 0;
+        if !c.lost_queued {
+            c.lost_queued = true;
+            let gn = c.gn;
+            self.notes.push((slot, gn, Note::Lost(errno)));
+        }
+        let c = &mut self.conns[slot as usize];
+        if c.chain_sent && c.sending && !c.shutdown_sent {
+            //: a graceful close chained behind a send that may never finish: cut the send
+            c.shutdown_sent = true;
+            c.inflight += 1;
+            let (fd, gn) = (c.fd, c.gn);
+            self.sqe(Sqe {
+                opcode: OP_SHUTDOWN,
+                fd,
+                len: libc::SHUT_RDWR as u32,
+                user_data: tag(T_SHUTDOWN, gn, slot),
+                ..Default::default()
+            });
+        }
+        self.start_close_chain(slot);
+    }
+
+    /// Graceful close: stop reading, flush the queue, then close.
+    fn close_after_flush(&mut self, slot: u32) {
+        let c = &mut self.conns[slot as usize];
+        if !c.used || c.closing {
+            return;
+        }
+        c.closing = true;
+        if c.q.is_empty() && !c.sending {
+            self.finish_graceful(slot);
+        } else if !c.sending {
+            self.pump_send(slot);
+        }
+    }
+
+    fn finish_graceful(&mut self, slot: u32) {
+        let c = &mut self.conns[slot as usize];
+        if !c.lost_queued {
+            c.lost_queued = true;
+            let gn = c.gn;
+            self.notes.push((slot, gn, Note::Lost(None)));
+        }
+        self.start_close_chain(slot);
+    }
+
+    /// Free the slot once every entry is back and the descriptor is closed.
+    fn maybe_free(&mut self, slot: u32) {
+        let c = &mut self.conns[slot as usize];
+        if !c.used || c.inflight != 0 || !c.fd_closed || !c.lost_done {
+            return;
+        }
+        if let Some(p) = c.proto.take() {
+            self.graveyard.push(p);
+        }
+        if let Some(f) = c.data_fn.take() {
+            self.graveyard.push(f);
+        }
+        if let Some(t) = c.transport.take() {
+            self.graveyard.push(t.into_any());
+        }
+        for b in c.q.drain(..) {
+            self.graveyard.push(b.into_any());
+        }
+        let gn = c.gn.wrapping_add(1) & 0xFF_FFFF;
+        *c = Conn {
+            gn,
+            ..Conn::default()
+        };
+        self.free.push(slot);
+        self.open -= 1;
+        self.stats.closed += 1;
+        let resume_at = self.cfg.max_connections.saturating_sub(self.cfg.resume_gap);
+        if self.accept_paused && self.open <= resume_at {
+            self.accept_paused = false;
+        }
+        self.sync_accepts();
+    }
+
+    fn accept_allowed(&self) -> bool {
+        !self.accept_paused && self.accept_retry_at.is_none()
+    }
+
+    fn sync_accepts(&mut self) {
+        let allowed = self.accept_allowed();
+        let depth = self.cfg.accept_depth;
+        for i in 0..self.listeners.len() {
+            let l = &mut self.listeners[i];
+            let want = l.wanted && !l.closed && allowed;
+            if want {
+                //: a multishot accept keeps taking connections off the backlog without
+                //  limit, so the cap can be overshot by the whole backlog. A bounded number
+                //  of single-shot accepts bounds the overshoot by that number.
+                let target = depth.max(1);
+                let fd = l.fd;
+                while self.listeners[i].inflight < target {
+                    self.listeners[i].inflight += 1;
+                    self.sqe(Sqe {
+                        opcode: OP_ACCEPT,
+                        ioprio: if depth == 0 { ACCEPT_MULTISHOT } else { 0 },
+                        fd,
+                        op_flags: libc::SOCK_CLOEXEC as u32,
+                        user_data: tag(T_ACCEPT, 0, i as u32),
+                        ..Default::default()
+                    });
+                }
+            } else if !want && l.inflight > 0 && !l.cancel_sent {
+                l.cancel_sent = true;
+                self.sqe(Sqe {
+                    opcode: OP_ASYNC_CANCEL,
+                    fd: -1,
+                    addr: tag(T_ACCEPT, 0, i as u32),
+                    //: IORING_ASYNC_CANCEL_ALL
+                    op_flags: 1,
+                    user_data: tag(T_CANCEL, 0, u32::MAX),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    fn next_slot(&mut self) -> Option<u32> {
+        self.free.pop()
+    }
+
+    fn timeout(&self) -> Option<Duration> {
+        self.accept_retry_at
+            .map(|t| t.saturating_duration_since(Instant::now()))
+    }
+}
+
+
+mod api;
+mod driver;
+use api::Transport;
+pub(crate) use api::init_pymodule;
+pub(crate) use driver::{mio_more, shutdown, wait};
