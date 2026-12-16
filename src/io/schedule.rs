@@ -47,6 +47,8 @@ struct Waiters {
 pub(crate) struct ScheduledIO {
     #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fd: RawFd,
+    /// Position in the runtime's table of live registrations.
+    pub(crate) slot: atomic::AtomicUsize,
     readiness: atomic::AtomicUsize,
     tick_r: atomic::AtomicU8,
     tick_w: atomic::AtomicU8,
@@ -57,11 +59,22 @@ impl ScheduledIO {
     pub(crate) fn new(fd: RawFd) -> Self {
         Self {
             fd,
+            slot: atomic::AtomicUsize::new(0),
             readiness: atomic::AtomicUsize::new(0),
             tick_r: atomic::AtomicU8::new(0),
             tick_w: atomic::AtomicU8::new(0),
             waiters: Mutex::new(Waiters::default()),
         }
+    }
+
+    /// Make a released entry ready for another descriptor. Needs exclusive access, which the
+    /// runtime only has once nothing else holds the entry.
+    pub(crate) fn reset(&mut self, fd: RawFd) {
+        self.fd = fd;
+        *self.readiness.get_mut() = 0;
+        *self.tick_r.get_mut() = 0;
+        *self.tick_w.get_mut() = 0;
+        *self.waiters.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = Waiters::default();
     }
 
     #[cfg(target_os = "linux")]

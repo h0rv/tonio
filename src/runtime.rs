@@ -32,6 +32,9 @@ use crate::{
     work::{LOCAL_WORKER, WorkSchedule, WorkerState, work_loop},
 };
 
+//: how many released I/O entries the runtime keeps for reuse
+const IO_POOL_CAP: usize = 256;
+
 //: handles the current-thread runtime runs between two I/O polls
 const CURRENT_THREAD_BUDGET: usize = 64;
 
@@ -43,7 +46,12 @@ pub struct RuntimeState {
 
 #[pyclass(frozen, subclass, module = "tonio._tonio")]
 pub struct Runtime {
+    #[cfg(unix)]
+    io_table: crate::io::table::IoTable,
+    #[cfg(windows)]
     io_registrations: papaya::HashMap<usize, Arc<ScheduledIO>>,
+    //: released entries that can serve the next registration, saving an allocation and a free
+    io_pool: Mutex<Vec<Arc<ScheduledIO>>>,
     io_registry: arc_swap::ArcSwapOption<mio::Registry>,
     io_pending_release: Mutex<Vec<Arc<ScheduledIO>>>,
     io_needs_release: atomic::AtomicBool,
@@ -90,7 +98,14 @@ impl Runtime {
         //        the kernel deregistration happened before the entry was parked,
         //        so no future batch can carry its token
         if self.io_needs_release.swap(false, atomic::Ordering::Acquire) {
-            self.io_pending_release.lock().unwrap().clear();
+            let mut released = self.io_pending_release.lock().unwrap();
+            let mut pool = self.io_pool.lock().unwrap();
+            for mut io in released.drain(..) {
+                //: only an entry nobody else holds can be handed to another descriptor
+                if pool.len() < IO_POOL_CAP && Arc::get_mut(&mut io).is_some() {
+                    pool.push(io);
+                }
+            }
         }
 
         //: re-arm interests (AFD polls are one-shot)
@@ -198,8 +213,21 @@ impl Runtime {
             .io_registry
             .load_full()
             .ok_or_else(|| anyhow::anyhow!("runtime is not running"))?;
-        let io = Arc::new(ScheduledIO::new(fd));
+        let pooled = self.io_pool.lock().unwrap().pop();
+        let io = match pooled {
+            Some(mut io) => match Arc::get_mut(&mut io) {
+                Some(entry) => {
+                    entry.reset(fd);
+                    io
+                }
+                None => Arc::new(ScheduledIO::new(fd)),
+            },
+            None => Arc::new(ScheduledIO::new(fd)),
+        };
         let token = Arc::as_ptr(&io).expose_provenance();
+        #[cfg(unix)]
+        self.io_table.insert(&io);
+        #[cfg(windows)]
         self.io_registrations.pin().insert(token, io.clone());
 
         #[cfg(unix)]
@@ -209,6 +237,9 @@ impl Runtime {
         let mut source = mio::IoSource::new(unsafe { BorrowedSocket::borrow_raw(fd) });
 
         if let Err(err) = registry.register(&mut source, Token(token), interest) {
+            #[cfg(unix)]
+            self.io_table.remove(&io);
+            #[cfg(windows)]
             self.io_registrations.pin().remove(&token);
             return Err(err.into());
         }
@@ -220,9 +251,13 @@ impl Runtime {
     }
 
     pub(crate) fn io_deregister(&self, io: &Arc<ScheduledIO>) {
+        #[cfg(windows)]
         let token = Arc::as_ptr(io).expose_provenance();
-        let regs = self.io_registrations.pin();
-        if let Some(io) = regs.remove(&token) {
+        #[cfg(unix)]
+        let removed = self.io_table.remove(io);
+        #[cfg(windows)]
+        let removed = self.io_registrations.pin().remove(&token).cloned();
+        if let Some(io) = removed {
             #[cfg(unix)]
             if let Some(registry) = self.io_registry.load().as_ref() {
                 _ = registry.deregister(&mut SourceFd(&io.fd));
@@ -388,14 +423,17 @@ impl Runtime {
     }
 
     fn cleanup_io(&self, state: &mut RuntimeState) {
-        let regs = self.io_registrations.pin();
         #[cfg(unix)]
-        for (_, io) in &regs {
-            _ = state.io.registry().deregister(&mut SourceFd(&io.fd));
-            _ = io.shutdown();
+        {
+            self.io_table.for_each(|io| {
+                _ = state.io.registry().deregister(&mut SourceFd(&io.fd));
+                _ = io.shutdown();
+            });
+            self.io_table.clear();
         }
         #[cfg(windows)]
         {
+            let regs = self.io_registrations.pin();
             let sources = self.io_sources.pin();
             for (_, source) in &sources {
                 _ = state.io.registry().deregister(&mut *source.lock().unwrap());
@@ -406,10 +444,11 @@ impl Runtime {
             }
             self.io_needs_rearm.store(false, atomic::Ordering::Release);
             self.io_pending_rearm.lock().unwrap().clear();
+            regs.clear();
         }
-        regs.clear();
         self.io_needs_release.store(false, atomic::Ordering::Release);
         self.io_pending_release.lock().unwrap().clear();
+        self.io_pool.lock().unwrap().clear();
     }
 
     fn teardown(&self, py: Python, state: &mut RuntimeState, threads_cvar: Arc<(Mutex<usize>, Condvar)>) {
@@ -594,7 +633,11 @@ impl Runtime {
         }
 
         Self {
+            #[cfg(unix)]
+            io_table: crate::io::table::IoTable::with_capacity(128),
+            #[cfg(windows)]
             io_registrations: papaya::HashMap::with_capacity(128),
+            io_pool: Mutex::new(Vec::with_capacity(IO_POOL_CAP)),
             io_registry: None.into(),
             io_pending_release: Mutex::new(Vec::new()),
             io_needs_release: atomic::AtomicBool::new(false),

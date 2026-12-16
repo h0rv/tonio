@@ -431,6 +431,37 @@ def test_held_operations_are_never_recycled(run: Run) -> None:
     run(main())
 
 
+def test_recycled_registrations_start_clean(run: Run) -> None:
+    # Closing a stream with a parked reader hands its readiness entry back to the runtime.
+    # The next connection must not inherit the shutdown mark, the waiter or old readiness.
+    async def main() -> None:
+        async with _listen() as listener:
+            for round_number in range(40):
+                async with _connect(listener) as (client, server):
+                    await client.send_all(b'x' * (round_number % 5))
+                    await tonio.sleep(0)
+                    parked = tonio.Event()
+
+                    async def reader(conn: TcpStream = server, started: tonio.Event = parked) -> None:
+                        started.set()
+                        with pytest.raises(OSError):
+                            while await conn.recv(64):
+                                pass
+
+                    async with tonio.scope() as scope:
+                        scope.spawn(reader())
+                        await parked.wait()
+                        await tonio.sleep(0)
+                        server.close()
+                async with _connect(listener) as (client, server):
+                    await client.send_all(b'ping')
+                    assert await server.recv(16) == b'ping'
+                    await server.send_all(b'pong')
+                    assert await client.receive_some(16) == b'pong'
+
+    run(main())
+
+
 def test_many_connections_leave_no_descriptors(run: Run) -> None:
     async def main() -> None:
         baseline = _open_fds()

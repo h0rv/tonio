@@ -1,5 +1,7 @@
 mod py;
 pub(crate) mod schedule;
+#[cfg(unix)]
+pub(crate) mod table;
 
 #[cfg(unix)]
 pub(crate) type RawFd = std::os::fd::RawFd;
