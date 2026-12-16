@@ -128,27 +128,18 @@ async def test_parent_cancels_nested_join_and_waits_for_cleanup() -> None:
     assert order == ['child', 'parent']
 
 
-def test_cancel_closes_unstarted_coroutines(run, monkeypatch):
-    scope = t.scope(immediate=True)
-    track = scope._track
+def test_cancel_closes_unstarted_coroutines(run):
     seen = []
-
-    def cancel_during_tracking(wrapper):
-        def factory(event, waiter):
-            scope.cancel()
-            return wrapper(event, waiter)
-
-        return track(factory)
-
-    monkeypatch.setattr(scope, '_track', cancel_during_tracking)
 
     async def child():
         seen.append('started')
 
     async def main():
+        scope = t.scope(immediate=True)
         tracked, late = child(), child()
         async with scope:
             scope.spawn(tracked)
+            scope.cancel()
             scope.spawn(late)
         assert inspect.getcoroutinestate(tracked) == inspect.CORO_CLOSED
         assert inspect.getcoroutinestate(late) == inspect.CORO_CLOSED

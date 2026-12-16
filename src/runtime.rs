@@ -710,7 +710,7 @@ impl Runtime {
         self.add_handle(Box::new(crate::handles::PyGenHandle::new(py, coro)));
     }
 
-    fn _spawn_pyasyncgen(&self, py: Python, coro: Py<PyAny>) {
+    pub(crate) fn _spawn_pyasyncgen(&self, py: Python, coro: Py<PyAny>) {
         if self.use_pyctx {
             let ctx = unsafe {
                 let ret = pyo3::ffi::PyContext_CopyCurrent();

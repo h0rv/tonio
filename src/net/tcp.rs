@@ -544,8 +544,8 @@ impl SendOp {
         self.poll(py)
     }
 
-    fn send(&mut self, py: Python<'_>, _value: Py<PyAny>) -> PyResult<Option<Py<Waiter>>> {
-        self.poll(py)
+    fn send(&mut self, py: Python<'_>, _value: Py<PyAny>) -> PyResult<Py<Waiter>> {
+        self.poll(py)?.ok_or_else(|| PyStopIteration::new_err(()))
     }
 
     fn throw(&mut self, value: Bound<'_, PyAny>) -> PyResult<()> {
