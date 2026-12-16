@@ -62,6 +62,15 @@ impl Socket {
         self.io.clear_w();
     }
 
+    #[cfg(feature = "iotrace")]
+    fn _io_state(&self) -> (usize, u64, bool, i64) {
+        self.io.state()
+    }
+
+    fn _io_is_shutdown(&self) -> bool {
+        self.io.is_shutdown()
+    }
+
     fn _io_close(&self, py: Python) {
         if let Ok(runtime) = crate::get_runtime(py) {
             runtime.get().io_deregister(&self.io);

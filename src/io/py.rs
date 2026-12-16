@@ -60,6 +60,8 @@ impl PyScheduledIO {
 
 pub(crate) fn init_pymodule(module: &Bound<PyModule>) -> PyResult<()> {
     module.add_class::<PyScheduledIO>()?;
+    #[cfg(feature = "iotrace")]
+    super::trace::init_pymodule(module)?;
 
     Ok(())
 }
