@@ -43,6 +43,10 @@ impl PyScheduledIO {
         self.io.consume_r()
     }
 
+    fn consume_readable(&self) -> bool {
+        self.io.consume_readable()
+    }
+
     fn consume_w(&self) -> bool {
         self.io.consume_w()
     }

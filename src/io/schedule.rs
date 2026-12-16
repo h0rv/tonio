@@ -242,6 +242,11 @@ impl ScheduledIO {
         self.consume(READ_ALL)
     }
 
+    /// Drain only the data edge. Close and error bits stay until a syscall reports them.
+    pub(crate) fn consume_readable(&self) -> bool {
+        self.consume(READABLE)
+    }
+
     pub(crate) fn consume_w(&self) -> bool {
         self.consume(WRITE_ALL)
     }

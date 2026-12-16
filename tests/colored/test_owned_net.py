@@ -80,6 +80,31 @@ def test_half_close_preserves_reply_direction(run: Run) -> None:
     run(main())
 
 
+def test_end_of_stream_arriving_with_the_last_bytes_is_not_lost(run: Run) -> None:
+    # The data and the FIN land in one readiness batch while the reader is parked. The short read
+    # that follows must still see the end of the stream on the next call.
+    async def main() -> None:
+        async with _listen() as listener:
+            for _ in range(30):
+                async with _connect(listener) as (client, server):
+
+                    async def read() -> tuple[bytes, bytes]:
+                        return await server.recv(4096), await server.recv(4096)
+
+                    async def write() -> None:
+                        await tonio.sleep(0.005)
+                        await client.send_all(b'last bytes')
+                        client.send_eof()
+
+                    async with tonio.scope(cancel_on_exc=True) as scope:
+                        scope.spawn(write())
+                        result, completed = await tonio.time.timeout(read(), 5)
+                    assert completed, 'recv never saw the end of the stream'
+                    assert result == (b'last bytes', b'')
+
+    run(main())
+
+
 def test_cancel_accept_then_accept_again(run: Run) -> None:
     async def main() -> None:
         async with _listen() as listener:

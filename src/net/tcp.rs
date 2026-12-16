@@ -102,6 +102,14 @@ impl Socket {
         Ok(registration.io.arm_direct(py, writing))
     }
 
+    /// Forget the data edge that woke us but keep a close or error edge: a short read does
+    /// not report one, and skipping the next syscall after a short read would then park forever.
+    fn consume_readable(&self) {
+        if let Some(registration) = &self.registration {
+            registration.io.consume_readable();
+        }
+    }
+
     /// Forget the readiness that woke us, so the next arm waits for a new edge.
     fn consume(&self, writing: bool) {
         if let Some(registration) = &self.registration {
@@ -186,7 +194,7 @@ impl TcpStream {
                 return Err(PyRuntimeError::new_err("another read is in progress"));
             }
         } else {
-            state.socket.consume(false);
+            state.socket.consume_readable();
         }
         let limit = buf.len();
         let mut skip = first && state.drained;
@@ -218,6 +226,7 @@ impl TcpStream {
                     }
                 }
             }
+            let tried = !skip;
             skip = false;
             match state.socket.arm(py, false) {
                 Ok(Some(waiter)) => {
@@ -225,7 +234,8 @@ impl TcpStream {
                     *parked = true;
                     return Ok(Step::Wait(waiter));
                 }
-                Ok(None) => state.socket.consume(false),
+                Ok(None) if tried => state.socket.consume(false),
+                Ok(None) => state.socket.consume_readable(),
                 Err(err) => {
                     if *parked {
                         state.read.busy = false;
