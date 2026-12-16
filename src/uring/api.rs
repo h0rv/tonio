@@ -287,6 +287,7 @@ impl Uring {
             listeners: Vec::new(),
             accept_paused: false,
             accept_retry_at: None,
+            accept_probing: false,
             starved: Vec::new(),
             notes: Vec::new(),
             graveyard: Vec::new(),

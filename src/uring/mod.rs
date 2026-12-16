@@ -250,6 +250,7 @@ struct Inner {
     listeners: Vec<Listener>,
     accept_paused: bool,
     accept_retry_at: Option<Instant>,
+    accept_probing: bool,
     starved: Vec<(u32, u32)>,
     notes: Vec<(u32, u32, Note)>,
     graveyard: Vec<Py<PyAny>>,
@@ -639,7 +640,9 @@ impl Inner {
                 //: a multishot accept keeps taking connections off the backlog without
                 //  limit, so the cap can be overshot by the whole backlog. A bounded number
                 //  of single-shot accepts bounds the overshoot by that number.
-                let target = depth.max(1);
+                //: after a failed accept (out of descriptors or memory) one accept probes until one succeeds,
+                //  so a retry costs one failure and not a whole depth of them
+                let target = if self.accept_probing { 1 } else { depth.max(1) };
                 let fd = l.fd;
                 if !direct {
                     while self.listeners[i].inflight < target {

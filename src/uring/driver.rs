@@ -485,6 +485,7 @@ fn accept_done(py: Python<'_>, cqe: Cqe, li: u32, ring: usize) {
             if r.cfg.direct {
                 r.rings[ring].used += 1;
             }
+            r.accept_probing = false;
             accepted = Some(res);
         } else {
             match -res {
@@ -492,6 +493,7 @@ fn accept_done(py: Python<'_>, cqe: Cqe, li: u32, ring: usize) {
                 _ => {
                     //: out of descriptors or memory, or something unexpected: try again later
                     r.stats.accept_errors += 1;
+                    r.accept_probing = true;
                     r.accept_retry_at = Some(Instant::now() + RETRY_ACCEPT_AFTER);
                 }
             }

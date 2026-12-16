@@ -1782,3 +1782,33 @@ def test_direct_a_connection_on_a_later_ring_wakes_a_sleeping_loop():
 
     stats = run(main)
     assert stats['rings'] == 3 and answered and answered[0] < 0.25
+
+
+def test_accept_out_of_descriptors_probes_with_one_accept_and_recovers_when_descriptors_return():
+    n = 120
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+
+    async def main():
+        ring = Uring(max_connections=n + 20, headroom=16, accept_depth=8)
+        sock, port = await serve_echo(ring, Echo)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (fds() + 40, hard))
+        try:
+            proc = hold(port, n, 0.2)
+            await t.sleep(1.0)
+            starved = ring.stats()
+            open_starved = ring.open_connections()
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        line = await t.spawn_blocking(proc.stdout.readline)
+        await t.spawn_blocking(proc.wait)
+        end = ring.stats()
+        ring.close()
+        sock.close()
+        return starved, open_starved, line, end
+
+    starved, open_starved, line, end = run(main)
+    assert 20 <= open_starved < n and starved['accept_errors'] > 0
+    # 1 s at one retry per 50 ms, one failing accept each, plus the first depth of 8
+    assert starved['accept_errors'] <= 8 + 25
+    assert line.strip() == f'ECHOED {n}'
+    assert end['rejected'] == 0
