@@ -17,6 +17,9 @@ pub(crate) fn init_pymodule(module: &Bound<PyModule>) -> PyResult<()> {
         module.add_class::<tcp::RecvOp>()?;
         module.add_class::<tcp::SendOp>()?;
         module.add_class::<tcp::AcceptOp>()?;
+        crate::awaitable::install_am_send::<tcp::RecvOp>(module.py());
+        crate::awaitable::install_am_send::<tcp::SendOp>(module.py());
+        crate::awaitable::install_am_send::<tcp::AcceptOp>(module.py());
         module.add_function(wrap_pyfunction!(native::_accept_tcp_batch, module)?)?;
     }
     module.add_class::<socket::Socket>()?;

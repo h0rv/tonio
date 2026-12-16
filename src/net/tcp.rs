@@ -16,13 +16,16 @@ use std::{
 
 use mio::Interest;
 use pyo3::{
-    exceptions::{PyOSError, PyRuntimeError, PyStopIteration, PyValueError},
+    exceptions::{PyOSError, PyRuntimeError, PyValueError},
     prelude::*,
     types::{PyBytes, PyTuple},
 };
 
 use super::native::Registration;
-use crate::events::Waiter;
+use crate::{
+    awaitable::{AwaitOp, Poll},
+    events::Waiter,
+};
 
 /// One `recv` never reads more than this, so the buffer can live on the stack.
 const RECV_CAP: usize = 65_536;
@@ -454,7 +457,7 @@ pub(super) struct RecvOp {
 }
 
 impl RecvOp {
-    fn poll(&mut self, py: Python<'_>) -> PyResult<Option<Py<Waiter>>> {
+    fn poll(&mut self, py: Python<'_>) -> PyResult<Poll> {
         let stream = self.stream.get();
         // Most reads are small requests, so keep their stack buffer small.
         let step = if self.limit <= SMALL_RECV {
@@ -465,9 +468,15 @@ impl RecvOp {
             stream.recv_step(py, &mut buf[..self.limit], &mut self.parked)?
         };
         match step {
-            Step::Wait(waiter) => Ok(Some(waiter)),
-            Step::Done(data) => Err(PyStopIteration::new_err(data.unbind())),
+            Step::Wait(waiter) => Ok(Poll::Wait(waiter.into_any())),
+            Step::Done(data) => Ok(Poll::Ready(data.into_any().unbind())),
         }
+    }
+}
+
+impl AwaitOp for RecvOp {
+    fn poll_op(&mut self, py: Python<'_>, _sent: Bound<'_, PyAny>) -> PyResult<Poll> {
+        self.poll(py)
     }
 }
 
@@ -485,12 +494,12 @@ impl RecvOp {
         slf
     }
 
-    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Py<Waiter>>> {
-        self.poll(py)
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.poll(py)?.into_yield()
     }
 
-    fn send(&mut self, py: Python<'_>, _value: Py<PyAny>) -> PyResult<Option<Py<Waiter>>> {
-        self.poll(py)
+    fn send(&mut self, py: Python<'_>, _value: Py<PyAny>) -> PyResult<Py<PyAny>> {
+        self.poll(py)?.into_yield()
     }
 
     fn throw(&mut self, value: Bound<'_, PyAny>) -> PyResult<()> {
@@ -514,10 +523,10 @@ pub(super) struct SendOp {
 }
 
 impl SendOp {
-    fn poll(&mut self, py: Python<'_>) -> PyResult<Option<Py<Waiter>>> {
+    fn poll(&mut self, py: Python<'_>) -> PyResult<Poll> {
         match self.stream.get().send_step(py, &mut self.send)? {
-            Step::Wait(waiter) => Ok(Some(waiter)),
-            Step::Done(()) => Ok(None),
+            Step::Wait(waiter) => Ok(Poll::Wait(waiter.into_any())),
+            Step::Done(()) => Ok(Poll::Ready(py.None())),
         }
     }
 
@@ -525,6 +534,12 @@ impl SendOp {
         if std::mem::take(&mut self.send.parked) {
             self.stream.get().release(true);
         }
+    }
+}
+
+impl AwaitOp for SendOp {
+    fn poll_op(&mut self, py: Python<'_>, _sent: Bound<'_, PyAny>) -> PyResult<Poll> {
+        self.poll(py)
     }
 }
 
@@ -540,12 +555,12 @@ impl SendOp {
         slf
     }
 
-    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Py<Waiter>>> {
-        self.poll(py)
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.poll(py)?.into_yield()
     }
 
-    fn send(&mut self, py: Python<'_>, _value: Py<PyAny>) -> PyResult<Py<Waiter>> {
-        self.poll(py)?.ok_or_else(|| PyStopIteration::new_err(()))
+    fn send(&mut self, py: Python<'_>, _value: Py<PyAny>) -> PyResult<Py<PyAny>> {
+        self.poll(py)?.into_yield()
     }
 
     fn throw(&mut self, value: Bound<'_, PyAny>) -> PyResult<()> {
@@ -720,10 +735,10 @@ pub(super) struct AcceptOp {
 }
 
 impl AcceptOp {
-    fn poll(&mut self, py: Python<'_>) -> PyResult<Option<Py<Waiter>>> {
+    fn poll(&mut self, py: Python<'_>) -> PyResult<Poll> {
         match self.listener.get().accept_step(py, &mut self.parked)? {
-            Step::Wait(waiter) => Ok(Some(waiter)),
-            Step::Done(stream) => Err(PyStopIteration::new_err(Py::new(py, stream)?)),
+            Step::Wait(waiter) => Ok(Poll::Wait(waiter.into_any())),
+            Step::Done(stream) => Ok(Poll::Ready(Py::new(py, stream)?.into_any())),
         }
     }
 
@@ -731,6 +746,12 @@ impl AcceptOp {
         if std::mem::take(&mut self.parked) {
             self.listener.get().release();
         }
+    }
+}
+
+impl AwaitOp for AcceptOp {
+    fn poll_op(&mut self, py: Python<'_>, _sent: Bound<'_, PyAny>) -> PyResult<Poll> {
+        self.poll(py)
     }
 }
 
@@ -746,12 +767,12 @@ impl AcceptOp {
         slf
     }
 
-    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Py<Waiter>>> {
-        self.poll(py)
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.poll(py)?.into_yield()
     }
 
-    fn send(&mut self, py: Python<'_>, _value: Py<PyAny>) -> PyResult<Option<Py<Waiter>>> {
-        self.poll(py)
+    fn send(&mut self, py: Python<'_>, _value: Py<PyAny>) -> PyResult<Py<PyAny>> {
+        self.poll(py)?.into_yield()
     }
 
     fn throw(&mut self, value: Bound<'_, PyAny>) -> PyResult<()> {

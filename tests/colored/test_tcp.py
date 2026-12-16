@@ -386,6 +386,27 @@ def test_end_of_stream_arriving_with_the_last_bytes_is_not_lost(run: Run) -> Non
     run(main())
 
 
+def test_operations_finish_when_driven_by_hand(run: Run) -> None:
+    # The runtime awaits through am_send. Iterating by hand takes the StopIteration path.
+    async def main() -> None:
+        async with _listen() as listener, _connect(listener) as (client, server):
+            await client.send_all(b'hello')
+            await tonio.sleep(0.01)
+            with pytest.raises(StopIteration) as received:
+                next(server.recv(16).__await__())
+            assert received.value.value == b'hello'
+            with pytest.raises(StopIteration) as sent:
+                next(server.send_all(b'back').__await__())
+            assert sent.value.value is None
+            assert await _read_to_eof_after(client, server) == b'back'
+
+    async def _read_to_eof_after(client: net.SocketStream, server: TcpStream) -> bytes:
+        server.close()
+        return await _read_to_eof(client)
+
+    run(main())
+
+
 def test_many_connections_leave_no_descriptors(run: Run) -> None:
     async def main() -> None:
         baseline = _open_fds()

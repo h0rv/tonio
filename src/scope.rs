@@ -342,6 +342,16 @@ struct ScopeChild {
     phase: Phase,
 }
 
+impl crate::awaitable::AwaitOp for ScopeChild {
+    fn poll_op(&mut self, py: Python<'_>, sent: Bound<'_, PyAny>) -> PyResult<crate::awaitable::Poll> {
+        // Throws arrive through `throw`, not here.
+        Ok(match self.step(py, Input::Send(sent))? {
+            Some(yielded) => crate::awaitable::Poll::Wait(yielded),
+            None => crate::awaitable::Poll::Ready(py.None()),
+        })
+    }
+}
+
 impl ScopeChild {
     /// Run the completion hook, then release the scope's join. The first failure wins.
     fn finish(&mut self, py: Python) -> PyResult<()> {
@@ -462,6 +472,7 @@ pub(crate) fn init_pymodule(module: &Bound<PyModule>) -> PyResult<()> {
     module.add_class::<PyGenScope>()?;
     module.add_class::<PyAsyncGenScope>()?;
     module.add_class::<ScopeChild>()?;
+    crate::awaitable::install_am_send::<ScopeChild>(module.py());
 
     Ok(())
 }
