@@ -354,6 +354,20 @@ impl ScheduledIO {
         self.consume(READ_ALL)
     }
 
+    /// Drain every read bit. True when that erased a close or error edge, which a later short read cannot report.
+    pub(crate) fn consume_r_lossy(&self) -> bool {
+        matches!(
+            self.readiness
+                .try_update(atomic::Ordering::AcqRel, atomic::Ordering::Acquire, |curr| {
+                    if curr & READ_ALL == 0 {
+                        return None;
+                    }
+                    Some(curr & !READ_ALL)
+                }),
+            Ok(previous) if previous & (READ_CLOSED | ERROR) != 0
+        )
+    }
+
     /// Drain only the data edge. Close and error bits stay until a syscall reports them.
     pub(crate) fn consume_readable(&self) -> bool {
         self.consume(READABLE)

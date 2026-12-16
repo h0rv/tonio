@@ -113,6 +113,12 @@ impl Socket {
         }
     }
 
+    fn consume_read_lossy(&self) -> bool {
+        self.registration
+            .as_ref()
+            .is_some_and(|registration| registration.io.consume_r_lossy())
+    }
+
     /// Forget the readiness that woke us, so the next arm waits for a new edge.
     fn consume(&self, writing: bool) {
         if let Some(registration) = &self.registration {
@@ -244,10 +250,7 @@ impl TcpStream {
                 }
                 //: the full consume can erase a close edge that arrived together with the data. A short
                 //  read after it proves nothing about the end of the stream, so it must not set `drained`.
-                Ok(None) if tried => {
-                    state.socket.consume(false);
-                    wiped = true;
-                }
+                Ok(None) if tried => wiped |= state.socket.consume_read_lossy(),
                 Ok(None) => state.socket.consume_readable(),
                 Err(err) => {
                     if *parked {
