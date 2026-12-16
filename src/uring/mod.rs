@@ -35,6 +35,10 @@ use std::{
     collections::VecDeque,
     io,
     os::fd::RawFd,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -42,7 +46,7 @@ use pyo3::{
     exceptions::{PyOSError, PyRuntimeError, PyValueError},
     ffi,
     prelude::*,
-    types::{PyBytes, PyDict, PyList},
+    types::{PyBytes, PyDict, PyList, PyTuple},
 };
 use raw::{
     ACCEPT_MULTISHOT, BufRing, CQE_F_BUFFER, CQE_F_MORE, Cqe, OP_ACCEPT, OP_ASYNC_CANCEL, OP_CLOSE, OP_POLL_ADD, OP_RECV,
@@ -75,6 +79,8 @@ struct Config {
     low_water: usize,
     cqe_budget: usize,
     wait_min: u32,
+    //: connections that stay idle this long are closed. `None` costs nothing.
+    idle_timeout: Option<Duration>,
 }
 
 #[derive(Default, Clone)]
@@ -99,12 +105,30 @@ struct Stats {
     peak_open: u64,
     mio_wakes: u64,
     callback_errors: u64,
+    idle_closed: u64,
+    streams_accepted: u64,
+}
+
+/// What an accepted connection becomes: a callback protocol, or a stream that goes to the
+/// acceptor with the given index.
+enum Kind {
+    Proto(Py<PyAny>),
+    Stream(usize),
+}
+
+/// Accepted streams that no coroutine has taken yet, and the event that wakes the one
+/// coroutine waiting for the next.
+struct Acceptor {
+    queue: VecDeque<Py<UringStream>>,
+    event: Py<Event>,
+    parked: bool,
+    closed: bool,
 }
 
 struct Listener {
     fd: RawFd,
     _sock: Py<PyAny>,
-    factory: Py<PyAny>,
+    kind: Kind,
     wanted: bool,
     closed: bool,
     inflight: u32,
@@ -137,12 +161,38 @@ struct Conn {
     proto: Option<Py<PyAny>>,
     data_fn: Option<Py<PyAny>>,
     transport: Option<Py<Transport>>,
+    //: stream mode: a coroutine reads and writes, nothing is called back
+    stream: bool,
+    //: a coroutine is parked in recv
+    rd_waiting: bool,
+    //: a coroutine is parked in send_all, above the high water mark
+    wr_waiting: bool,
+    //: most bytes the next receive may take
+    want: u32,
+    //: received but not yet handed to a coroutine
+    ready: Option<Py<PyBytes>>,
+    //: sticky socket error, raised by every later recv and send_all
+    rerr: Option<i32>,
+    revent: Option<Py<Event>>,
+    wevent: Option<Py<Event>>,
+    flags: Option<Arc<StreamFlags>>,
+    //: set while the peer is silent and nothing is queued (only with an idle timeout)
+    idle_since: Option<Instant>,
+}
+
+/// The parts of a stream's state that its handle must still answer after the slot is reused.
+#[derive(Default)]
+struct StreamFlags {
+    disconnected: AtomicBool,
+    timed_out: AtomicBool,
 }
 
 enum Note {
     Lost(Option<i32>),
     PauseWriting,
     ResumeWriting,
+    WakeRead,
+    WakeWrite,
 }
 
 //: at most three linked entries are ever submitted together
@@ -169,6 +219,10 @@ struct Inner {
     starved: Vec<(u32, u32)>,
     notes: Vec<(u32, u32, Note)>,
     graveyard: Vec<Py<PyAny>>,
+    acceptors: Vec<Acceptor>,
+    //: the time at the end of the last wait, kept only with an idle timeout
+    now: Instant,
+    sweep_at: Option<Instant>,
     stats: Stats,
 }
 
@@ -184,6 +238,12 @@ pub(crate) fn active() -> bool {
 
 fn not_here() -> PyErr {
     PyRuntimeError::new_err("the io_uring transport is only usable on the thread that created it")
+}
+
+/// Like `with`, but a missing or busy ring is `None` instead of an error. A stream operation
+/// that finds no ring reports its connection as closed.
+fn try_with<R>(f: impl FnOnce(&mut Inner) -> R) -> Option<R> {
+    RING.with(|cell| cell.try_borrow_mut().ok().and_then(|mut guard| guard.as_mut().map(|inner| f(inner))))
 }
 
 fn with<R>(f: impl FnOnce(&mut Inner) -> R) -> PyResult<R> {
@@ -261,13 +321,18 @@ impl Inner {
         if !c.used || c.recv_armed || c.paused || c.closing || c.dead || c.eof {
             return;
         }
+        //: a stream receives only while a coroutine waits, one single-shot entry at a time
+        if c.stream && !c.rd_waiting {
+            return;
+        }
         c.recv_armed = true;
         c.inflight += 1;
         let e = Sqe {
             opcode: OP_RECV,
             flags: SQE_BUFFER_SELECT,
-            ioprio: if multishot { RECV_MULTISHOT } else { 0 },
+            ioprio: if multishot && !c.stream { RECV_MULTISHOT } else { 0 },
             fd: c.fd,
+            len: if c.stream { c.want } else { 0 },
             user_data: tag(T_RECV, c.gn, slot),
             buf_group: BGID,
             ..Default::default()
@@ -377,9 +442,17 @@ impl Inner {
             }
         }
         c.qbytes = 0;
+        let gn = c.gn;
+        if c.stream {
+            if c.rerr.is_none() {
+                c.rerr = errno;
+            }
+            self.notes.push((slot, gn, Note::WakeRead));
+            self.notes.push((slot, gn, Note::WakeWrite));
+        }
+        let c = &mut self.conns[slot as usize];
         if !c.lost_queued {
             c.lost_queued = true;
-            let gn = c.gn;
             self.notes.push((slot, gn, Note::Lost(errno)));
         }
         let c = &mut self.conns[slot as usize];
@@ -441,6 +514,12 @@ impl Inner {
         for b in c.q.drain(..) {
             self.graveyard.push(b.into_any());
         }
+        for o in [c.ready.take().map(Py::into_any), c.revent.take().map(Py::into_any), c.wevent.take().map(Py::into_any)]
+            .into_iter()
+            .flatten()
+        {
+            self.graveyard.push(o);
+        }
         let gn = c.gn.wrapping_add(1) & 0xFF_FFFF;
         *c = Conn {
             gn,
@@ -498,6 +577,34 @@ impl Inner {
         }
     }
 
+    /// Close every connection whose peer has been silent for the idle timeout, then schedule
+    /// the next sweep. A sweep walks the whole table, so it runs a few times per timeout.
+    fn sweep_idle(&mut self) {
+        let Some(timeout) = self.cfg.idle_timeout else { return };
+        if self.sweep_at.is_some_and(|at| self.now < at) {
+            return;
+        }
+        self.sweep_at = Some(self.now + (timeout / 4).clamp(Duration::from_millis(5), Duration::from_secs(5)));
+        let now = self.now;
+        for slot in 0..self.conns.len() as u32 {
+            let c = &mut self.conns[slot as usize];
+            let expired = c.used
+                && !c.dead
+                && !c.closing
+                && !c.sending
+                && c.q.is_empty()
+                && c.idle_since.is_some_and(|t| now.saturating_duration_since(t) >= timeout);
+            if expired {
+                c.idle_since = None;
+                if let Some(f) = &c.flags {
+                    f.timed_out.store(true, Ordering::Release);
+                }
+                self.stats.idle_closed += 1;
+                self.lose(slot, None);
+            }
+        }
+    }
+
     fn next_slot(&mut self) -> Option<u32> {
         self.free.pop()
     }
@@ -511,6 +618,9 @@ impl Inner {
 
 mod api;
 mod driver;
+mod stream;
+use crate::events::Event;
 use api::Transport;
+use stream::UringStream;
 pub(crate) use api::init_pymodule;
 pub(crate) use driver::{mio_more, shutdown, wait};

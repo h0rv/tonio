@@ -72,6 +72,11 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        let limit = match (limit, r.sweep_at) {
+            (Some(a), Some(at)) => Some(a.min(at.saturating_duration_since(Instant::now()))),
+            (None, Some(at)) => Some(at.saturating_duration_since(Instant::now())),
+            (a, None) => a,
+        };
         r.stats.enters += 1;
         Prep {
             fd: r.raw.fd,
@@ -93,6 +98,12 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
         }
     }
 
+    inner(|r| {
+        if r.cfg.idle_timeout.is_some() {
+            r.now = Instant::now();
+            r.sweep_idle();
+        }
+    });
     let budget = inner(|r| r.cfg.cqe_budget);
     let mut handled = 0usize;
     let mut batch = [Cqe {
@@ -206,6 +217,7 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32) {
         }
         let live = !c.dead && !c.closing;
         let paused = c.paused;
+        let stream = c.stream;
         if res > 0 {
             let Some(b) = bid else { return Step::Skip };
             if live {
@@ -220,6 +232,13 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32) {
         if res == 0 {
             if live {
                 c.eof = true;
+                if stream {
+                    c.idle_since = None;
+                    if c.rd_waiting {
+                        r.notes.push((slot, gn, Note::WakeRead));
+                    }
+                    return Step::Skip;
+                }
                 return Step::Eof;
             }
             return Step::Skip;
@@ -227,7 +246,7 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32) {
         match -res {
             libc::ENOBUFS => {
                 r.stats.enobufs += 1;
-                if live && !paused {
+                if live && !paused && (!stream || c.rd_waiting) {
                     r.starved.push((slot, gn));
                 }
                 Step::Skip
@@ -243,6 +262,28 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32) {
             // SAFETY: the kernel filled len bytes and the buffer is not handed back yet.
             let bytes = PyBytes::new(py, unsafe { std::slice::from_raw_parts(ptr, len) });
             inner(|r| r.bufs.add(bid));
+            let delivered = inner(|r| {
+                let now = r.now;
+                let idle = r.cfg.idle_timeout.is_some();
+                let c = &mut r.conns[slot as usize];
+                if !c.stream {
+                    if idle {
+                        c.idle_since = Some(now);
+                    }
+                    return false;
+                }
+                c.idle_since = None;
+                if let Some(old) = c.ready.replace(bytes.clone().unbind()) {
+                    r.graveyard.push(old.into_any());
+                }
+                if c.rd_waiting {
+                    r.notes.push((slot, gn, Note::WakeRead));
+                }
+                true
+            });
+            if delivered {
+                return finish_recv(slot, gn, more, res);
+            }
             let f = inner(|r| r.conns[slot as usize].data_fn.as_ref().map(|f| f.clone_ref(py)));
             if let Some(f) = f
                 && let Err(err) = call_one(py, &f, bytes.as_ptr())
@@ -263,9 +304,16 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32) {
         }
         Step::Lost(e) => inner(|r| r.lose(slot, Some(e))),
     }
+    finish_recv(slot, gn, more, res);
+}
+
+/// Re-arm a callback connection's receive and free the slot if this was its last entry.
+/// A stream is armed again only when a coroutine asks for more.
+fn finish_recv(slot: u32, gn: u32, more: bool, res: i32) {
     inner(|r| {
         if r.conn_live(slot, gn) {
-            if !more && (res > 0 || res == -libc::ECANCELED) {
+            let stream = r.conns[slot as usize].stream;
+            if !stream && !more && (res > 0 || res == -libc::ECANCELED) {
                 r.arm_recv(slot);
             }
             r.maybe_free(slot);
@@ -328,10 +376,17 @@ fn send_done(cqe: Cqe, slot: u32, gn: u32) {
             c.chain_sent = false;
         }
         let c = &mut r.conns[slot as usize];
+        if r.cfg.idle_timeout.is_some() && !c.stream {
+            c.idle_since = Some(r.now);
+        }
         if c.paused_writes && c.qbytes <= r.cfg.low_water {
             c.paused_writes = false;
             let gn = c.gn;
             r.notes.push((slot, gn, Note::ResumeWriting));
+        }
+        if c.wr_waiting && c.qbytes <= r.cfg.low_water {
+            let gn = c.gn;
+            r.notes.push((slot, gn, Note::WakeWrite));
         }
         if !c.q.is_empty() {
             r.pump_send(slot);
@@ -394,12 +449,23 @@ fn new_connection(py: Python<'_>, li: u32, fd: RawFd) {
             r.stats.accept_pauses += 1;
             r.sync_accepts();
         }
-        Some((slot, gn, r.listeners[li as usize].factory.clone_ref(py)))
+        if r.cfg.idle_timeout.is_some() {
+            r.conns[slot as usize].idle_since = Some(r.now);
+        }
+        let target = match &r.listeners[li as usize].kind {
+            Kind::Proto(f) => Target::Proto(f.clone_ref(py)),
+            Kind::Stream(a) => Target::Stream(*a),
+        };
+        Some((slot, gn, target))
     });
-    let Some((slot, gn, factory)) = made else {
+    let Some((slot, gn, target)) = made else {
         // SAFETY: fd is a socket this call owns.
         unsafe { libc::close(fd) };
         return;
+    };
+    let factory = match target {
+        Target::Proto(f) => f,
+        Target::Stream(a) => return new_stream(py, a, slot, gn),
     };
     let transport = match Py::new(py, Transport { slot, gn }) {
         Ok(t) => t,
@@ -422,6 +488,44 @@ fn new_connection(py: Python<'_>, li: u32, fd: RawFd) {
             c.transport = Some(transport);
             r.arm_recv(slot);
         }),
+        Err(err) => {
+            report(py, err);
+            abandon(slot);
+        }
+    }
+}
+
+enum Target {
+    Proto(Py<PyAny>),
+    Stream(usize),
+}
+
+/// Hand a new connection to the coroutine that accepts streams.
+fn new_stream(py: Python<'_>, acceptor: usize, slot: u32, gn: u32) {
+    let flags = Arc::new(StreamFlags::default());
+    let stream = Py::new(
+        py,
+        UringStream {
+            slot,
+            gn,
+            flags: flags.clone(),
+        },
+    );
+    match stream {
+        Ok(stream) => {
+            let wake = inner(|r| {
+                let c = &mut r.conns[slot as usize];
+                c.stream = true;
+                c.flags = Some(flags);
+                r.stats.streams_accepted += 1;
+                let a = &mut r.acceptors[acceptor];
+                a.queue.push_back(stream);
+                std::mem::take(&mut a.parked).then(|| a.event.clone_ref(py))
+            });
+            if let Some(event) = wake {
+                event.get().set(py);
+            }
+        }
         Err(err) => {
             report(py, err);
             abandon(slot);
@@ -452,6 +556,10 @@ fn deliver_notes(py: Python<'_>) -> bool {
         }
         any = true;
         for (slot, gn, note) in notes {
+            if let Note::WakeRead | Note::WakeWrite = note {
+                wake(py, slot, gn, matches!(note, Note::WakeRead));
+                continue;
+            }
             let proto = inner(|r| r.conn_live(slot, gn).then(|| r.conns[slot as usize].proto.as_ref().map(|p| p.clone_ref(py))).flatten());
             if let Some(proto) = &proto {
                 let bound = proto.bind(py);
@@ -468,6 +576,7 @@ fn deliver_notes(py: Python<'_>) -> bool {
                     },
                     Note::PauseWriting => optional(bound, "pause_writing"),
                     Note::ResumeWriting => optional(bound, "resume_writing"),
+                    Note::WakeRead | Note::WakeWrite => Ok(()),
                 };
                 if let Err(err) = result {
                     report(py, err);
@@ -483,6 +592,21 @@ fn deliver_notes(py: Python<'_>) -> bool {
             }
         }
         drain_graveyard();
+    }
+}
+
+/// Wake the coroutine parked in recv or send_all, if there still is one.
+fn wake(py: Python<'_>, slot: u32, gn: u32, read: bool) {
+    let event = inner(|r| {
+        if !r.conn_live(slot, gn) {
+            return None;
+        }
+        let c = &r.conns[slot as usize];
+        let (parked, event) = if read { (c.rd_waiting, &c.revent) } else { (c.wr_waiting, &c.wevent) };
+        event.as_ref().filter(|_| parked).map(|e| e.clone_ref(py))
+    });
+    if let Some(event) = event {
+        event.get().set(py);
     }
 }
 
@@ -503,6 +627,9 @@ pub(crate) fn shutdown(py: Python<'_>) {
         for l in &mut r.listeners {
             l.closed = true;
         }
+        for a in &mut r.acceptors {
+            a.closed = true;
+        }
         r.accept_paused = true;
         r.sync_accepts();
         for slot in 0..r.conns.len() as u32 {
@@ -511,6 +638,15 @@ pub(crate) fn shutdown(py: Python<'_>) {
             }
         }
     });
+    let parked = inner(|r| {
+        r.acceptors
+            .iter_mut()
+            .filter_map(|a| std::mem::take(&mut a.parked).then(|| a.event.clone_ref(py)))
+            .collect::<Vec<_>>()
+    });
+    for event in parked {
+        event.get().set(py);
+    }
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let done = inner(|r| r.open == 0 && r.listeners.iter().all(|l| l.inflight == 0));

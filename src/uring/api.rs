@@ -1,6 +1,7 @@
 //! The Python surface: `Uring`, `Transport` and `UringServer`. Every object is a handle into
 //! state that lives on the runtime thread, so none of them holds data of its own.
 use super::*;
+use stream::UringAcceptor;
 
 /// The write side of one accepted connection. Valid only on the runtime thread.
 #[pyclass(frozen, module = "tonio._tonio")]
@@ -154,7 +155,7 @@ impl Uring {
     #[pyo3(signature = (
         entries = 4096, cq_entries = 65536, buffers = 4096, buffer_size = 1024, multishot = false,
         defer_taskrun = true, max_connections = 60_000, accept_depth = 64, headroom = 2048, resume_gap = None,
-        high_water = 262_144, low_water = 65_536, cqe_budget = 4096, wait_min = 1
+        high_water = 262_144, low_water = 65_536, cqe_budget = 4096, wait_min = 1, idle_timeout = None
     ))]
     fn new(
         py: Python<'_>,
@@ -172,6 +173,7 @@ impl Uring {
         low_water: usize,
         cqe_budget: usize,
         wait_min: u32,
+        idle_timeout: Option<f64>,
     ) -> PyResult<Self> {
         if active() {
             return Err(PyRuntimeError::new_err("this thread already has an io_uring transport"));
@@ -179,6 +181,11 @@ impl Uring {
         if max_connections == 0 || !entries.is_power_of_two() || low_water > high_water || wait_min == 0 {
             return Err(PyValueError::new_err("invalid io_uring transport settings"));
         }
+        let idle_timeout = match idle_timeout {
+            None => None,
+            Some(s) if s.is_finite() && s > 0.0 => Some(Duration::from_secs_f64(s)),
+            Some(_) => return Err(PyValueError::new_err("idle_timeout must be a positive number of seconds")),
+        };
         let runtime = crate::get_runtime(py)?.get();
         let mio_fd = runtime.current_thread_io_fd().ok_or_else(|| {
             PyRuntimeError::new_err("the io_uring transport needs the running current-thread runtime; call it from a coroutine")
@@ -200,6 +207,7 @@ impl Uring {
             low_water,
             cqe_budget,
             wait_min,
+            idle_timeout,
         };
         let mut conns = Vec::new();
         conns.resize_with(slots as usize, Conn::default);
@@ -220,6 +228,9 @@ impl Uring {
             starved: Vec::new(),
             notes: Vec::new(),
             graveyard: Vec::new(),
+            acceptors: Vec::new(),
+            now: Instant::now(),
+            sweep_at: idle_timeout.map(|t| Instant::now() + (t / 4).clamp(Duration::from_millis(5), Duration::from_secs(5))),
             stats: Stats::default(),
         });
         inner.arm_mio();
@@ -238,7 +249,7 @@ impl Uring {
             listeners.push(Listener {
                 fd,
                 _sock: sock.unbind(),
-                factory: factory.clone_ref(py),
+                kind: Kind::Proto(factory.clone_ref(py)),
                 wanted: true,
                 closed: false,
                 inflight: 0,
@@ -261,7 +272,72 @@ impl Uring {
         })?
     }
 
+    /// Accept on already listening sockets and hand each connection to a coroutine as a
+    /// stream: `await acceptor.accept()` returns a `UringStream`.
+    fn listen(&self, py: Python<'_>, sockets: &Bound<'_, PyAny>) -> PyResult<UringAcceptor> {
+        let mut listeners = Vec::new();
+        for sock in sockets.try_iter()? {
+            let sock = sock?;
+            let fd: RawFd = sock.call_method0("fileno")?.extract()?;
+            listeners.push((fd, sock.unbind()));
+        }
+        let event = Py::new(py, Event::new())?;
+        with(|r| {
+            let total = (r.listeners.len() + listeners.len()) as u32 * r.cfg.accept_depth;
+            let headroom = r.conns.len() as u32 - r.cfg.max_connections;
+            if total > headroom {
+                return Err(PyValueError::new_err(format!(
+                    "listeners x accept_depth ({total}) must not exceed headroom ({headroom}): that many accepts can land after the cap is reached"
+                )));
+            }
+            let index = r.acceptors.len();
+            r.acceptors.push(super::Acceptor {
+                queue: VecDeque::new(),
+                event,
+                parked: false,
+                closed: false,
+            });
+            let first = r.listeners.len();
+            let count = listeners.len();
+            for (fd, sock) in listeners {
+                r.listeners.push(Listener {
+                    fd,
+                    _sock: sock,
+                    kind: Kind::Stream(index),
+                    wanted: true,
+                    closed: false,
+                    inflight: 0,
+                    cancel_sent: false,
+                });
+            }
+            r.sync_accepts();
+            Ok(UringAcceptor { index, first, count })
+        })?
+    }
+
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        collect_stats(py)
+    }
+
+    fn open_connections(&self) -> PyResult<u32> {
+        with(|r| r.open)
+    }
+
+    /// Close every connection and release the ring.
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        with(|_| ())?;
+        shutdown(py);
+        Ok(())
+    }
+}
+
+/// The counters of the ring owned by the calling thread.
+#[pyfunction]
+pub(crate) fn ring_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    collect_stats(py)
+}
+
+fn collect_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
         let (s, open, overflow, backlog) = with(|r| (r.stats.clone(), r.open, r.raw.overflow_count(), r.backlog.len()))?;
         let d = PyDict::new(py);
         d.set_item("enters", s.enters)?;
@@ -287,19 +363,27 @@ impl Uring {
         d.set_item("mio_wakes", s.mio_wakes)?;
         d.set_item("callback_errors", s.callback_errors)?;
         d.set_item("open", open)?;
+        d.set_item("idle_closed", s.idle_closed)?;
+        d.set_item("streams_accepted", s.streams_accepted)?;
+        with(|r| {
+            let used = r.conns.iter().filter(|c| c.used).count();
+            let queued: usize = r.conns.iter().map(|c| c.q.len()).sum();
+            let ready: usize = r.conns.iter().filter(|c| c.ready.is_some()).count();
+            [
+                ("slots", r.conns.len()),
+                ("slots_used", used),
+                ("slots_free", r.free.len()),
+                ("starved", r.starved.len()),
+                ("notes", r.notes.len()),
+                ("graveyard", r.graveyard.len()),
+                ("send_queue_entries", queued),
+                ("ready_unread", ready),
+                ("accept_queue", r.acceptors.iter().map(|a| a.queue.len()).sum()),
+            ]
+        })?
+        .into_iter()
+        .try_for_each(|(k, v)| d.set_item(k, v))?;
         Ok(d)
-    }
-
-    fn open_connections(&self) -> PyResult<u32> {
-        with(|r| r.open)
-    }
-
-    /// Close every connection and release the ring.
-    fn close(&self, py: Python<'_>) -> PyResult<()> {
-        with(|_| ())?;
-        shutdown(py);
-        Ok(())
-    }
 }
 
 fn io_err(err: io::Error) -> PyErr {
@@ -308,8 +392,10 @@ fn io_err(err: io::Error) -> PyErr {
 
 pub(crate) fn init_pymodule(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Uring>()?;
+    module.add_function(wrap_pyfunction!(ring_stats, module)?)?;
     module.add_class::<Transport>()?;
     module.add_class::<UringServer>()?;
+    super::stream::init(module)?;
     let _ = PyList::empty(module.py());
     Ok(())
 }
