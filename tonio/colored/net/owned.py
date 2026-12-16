@@ -96,12 +96,14 @@ class _Endpoint:
 class OwnedStream(_Endpoint):
     """An accepted connection. Cancelling send_all may leave a prefix sent."""
 
-    __slots__ = ('_watched',)
+    __slots__ = ('_drained', '_watched')
+    _drained: bool
     _watched: bool
 
     @classmethod
     def _from_socket(cls, sock: socket.socket) -> Self:
         stream = super()._from_socket(sock)
+        stream._drained = False
         stream._watched = False
         return stream
 
@@ -125,6 +127,7 @@ class OwnedStream(_Endpoint):
             owner._lock = self._lock
             owner._io = None
             owner._reading = owner._writing = False
+            owner._drained = False
             owner._watched = True
             owner._sock = self._release()
             return owner
@@ -168,16 +171,24 @@ class OwnedStream(_Endpoint):
         with self._lock:
             if self._reading:
                 raise RuntimeError('another read is in progress')
-            try:
-                return self._socket().recv(size)
-            except BlockingIOError:
-                self._reading = True
+            # A short read emptied the socket buffer. Wait for the next edge
+            # instead of paying for a read that can only say "try again".
+            if not self._drained:
+                try:
+                    data = self._socket().recv(size)
+                    self._drained = 0 < len(data) < size
+                    return data
+                except BlockingIOError:
+                    pass
+            self._reading = True
         try:
             while True:
                 await self._wait()
                 with self._lock:
                     try:
-                        return self._socket().recv(size)
+                        data = self._socket().recv(size)
+                        self._drained = 0 < len(data) < size
+                        return data
                     except BlockingIOError:
                         pass
         finally:
@@ -283,7 +294,8 @@ class OwnedListener(_Endpoint):
                     self._reading = False
         try:
             sock.setblocking(False)
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if sys.platform != 'linux':
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except BaseException:
             sock.close()
             raise
@@ -311,6 +323,8 @@ async def open_owned_listeners(port: int, *, host: str) -> list[OwnedListener]:
             if family == socket.AF_INET6:
                 sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             sock.bind((address[0], port, *address[2:]))
+            # Accepted sockets inherit this on Linux. No call per connection.
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.listen(4096)
             listener = OwnedListener._from_socket(sock)
             listeners.append(listener)
