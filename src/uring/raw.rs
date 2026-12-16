@@ -19,6 +19,7 @@ pub(super) const OP_SEND: u8 = 26;
 pub(super) const OP_RECV: u8 = 27;
 pub(super) const OP_SHUTDOWN: u8 = 34;
 
+pub(super) const SQE_FIXED_FILE: u8 = 1 << 0;
 pub(super) const SQE_IO_LINK: u8 = 1 << 2;
 pub(super) const SQE_IO_HARDLINK: u8 = 1 << 3;
 pub(super) const SQE_BUFFER_SELECT: u8 = 1 << 5;
@@ -40,6 +41,9 @@ const ENTER_GETEVENTS: u32 = 1;
 const ENTER_EXT_ARG: u32 = 1 << 3;
 const SQ_CQ_OVERFLOW: u32 = 1 << 1;
 const REGISTER_PBUF_RING: libc::c_uint = 22;
+const REGISTER_EVENTFD: libc::c_uint = 4;
+const REGISTER_FILES2: libc::c_uint = 13;
+const RSRC_REGISTER_SPARSE: u32 = 1;
 
 pub(super) const ACCEPT_MULTISHOT: u16 = 1;
 pub(super) const RECV_MULTISHOT: u16 = 1 << 1;
@@ -124,6 +128,16 @@ struct GetEventsArg {
     min_wait_usec: u32,
     ts: u64,
 }
+
+#[repr(C)]
+struct RsrcRegister {
+    nr: u32,
+    flags: u32,
+    resv2: u64,
+    data: u64,
+    tags: u64,
+}
+const _: () = assert!(size_of::<RsrcRegister>() == 32);
 
 #[repr(C)]
 struct BufReg {
@@ -279,6 +293,38 @@ impl Raw {
                 _sqes_map: sqes_map,
             })
         }
+    }
+
+    /// Register an empty fixed-file table of `slots` entries (direct descriptors). The kernel
+    /// refuses a table larger than the soft RLIMIT_NOFILE (io_uring/rsrc.c, io_sqe_files_register).
+    pub(super) fn register_files_sparse(&self, slots: u32) -> io::Result<()> {
+        let reg = RsrcRegister {
+            nr: slots,
+            flags: RSRC_REGISTER_SPARSE,
+            resv2: 0,
+            data: 0,
+            tags: 0,
+        };
+        // SAFETY: reg matches struct io_uring_rsrc_register and lives through the call.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_io_uring_register,
+                self.fd,
+                REGISTER_FILES2,
+                &raw const reg,
+                size_of::<RsrcRegister>() as u32,
+            )
+        };
+        if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    /// The kernel signals `efd` when completion work is queued for a DEFER_TASKRUN ring, which
+    /// is the only way to learn of it without entering the ring.
+    pub(super) fn register_eventfd(&self, efd: RawFd) -> io::Result<()> {
+        let v: i32 = efd;
+        // SAFETY: v is a valid i32 that lives through the call.
+        let rc = unsafe { libc::syscall(libc::SYS_io_uring_register, self.fd, REGISTER_EVENTFD, &raw const v, 1u32) };
+        if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
     }
 
     /// Entries written but not yet consumed by the kernel.

@@ -13,6 +13,7 @@ import os
 import resource
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -93,6 +94,7 @@ MODES = [
     pytest.param({'defer_taskrun': False}, id='single-coop'),
     pytest.param({'multishot': True, 'defer_taskrun': False}, id='multishot-coop'),
     pytest.param({'accept_depth': 0}, id='multishot-accept'),
+    pytest.param({'direct': True, 'table_size': 1024, 'max_connections': 6000, 'headroom': 128}, id='direct-rings'),
 ]
 
 
@@ -1477,3 +1479,306 @@ def test_close_fails_parked_recv_and_send_all_with_ebadf_and_is_idempotent():
     server = run(main)
     assert server.errors == []
     assert got == {'recv': 9, 'send': 9}
+
+
+# ---------------------------------------------------------------------------------------
+# Direct descriptors: accepted sockets live in the rings' fixed-file tables.
+# ---------------------------------------------------------------------------------------
+
+DIRECT = {'direct': True, 'table_size': 64, 'max_connections': 150, 'headroom': 16, 'accept_depth': 8}
+
+
+def hold(port: int, n: int, hold_for: float) -> subprocess.Popen:
+    """Hold `n` connections from another process, so the client's descriptors are not ours."""
+    code = (
+        'import resource,socket,sys,time\n'
+        'resource.setrlimit(resource.RLIMIT_NOFILE,(resource.getrlimit(resource.RLIMIT_NOFILE)[1],)*2)\n'
+        'port,n,hold=int(sys.argv[1]),int(sys.argv[2]),float(sys.argv[3])\n'
+        'cs=[socket.create_connection(("127.0.0.1",port),timeout=60) for _ in range(n)]\n'
+        'for i,c in enumerate(cs): c.sendall(b"%d" % i)\n'
+        'ok=sum(c.recv(16)==b"%d" % i for i,c in enumerate(cs))\n'
+        'print("ECHOED",ok,flush=True)\n'
+        'time.sleep(hold)\n'
+    )
+    return subprocess.Popen([sys.executable, '-I', '-c', code, str(port), str(n), str(hold_for)], stdout=subprocess.PIPE, text=True)
+
+
+def test_direct_spreads_over_rings_lowest_first_and_takes_no_process_descriptors():
+    before = fds()
+    n = 130
+    clients = []
+
+    def connect(port):
+        for _ in range(n):
+            clients.append(socket.create_connection((HOST, port)))
+
+    def talk():
+        for i, c in enumerate(clients):
+            c.sendall(b'%d' % i)
+        for i, c in enumerate(clients):
+            assert recv_exact(c, len(b'%d' % i)) == b'%d' % i
+
+    def close_all():
+        for c in clients:
+            c.close()
+
+    async def main():
+        ring = Uring(**DIRECT)
+        sock, port = await serve_echo(ring, Echo)
+        base = fds()
+        await t.spawn_blocking(connect, port)
+        await t.spawn_blocking(talk)
+        peak = ring.stats()
+        process_fds_while_open = fds() - len(clients)
+        await t.spawn_blocking(close_all)
+        for _ in range(300):
+            if ring.open_connections() == 0:
+                break
+            await t.sleep(0.01)
+        done = ring.stats()
+        ring.close()
+        sock.close()
+        return base, process_fds_while_open, peak, done
+
+    base, during, peak, done = run(main)
+    assert peak['rings'] == 3 and peak['table_slots'] == 3 * 64
+    assert peak['open'] == n and peak['table_used'] == n
+    #: the accepted sockets took no process descriptor: the count only grew by the client ends
+    assert during == base
+    assert done['table_used'] == 0 and done['rejected'] == 0 and done['callback_errors'] == 0
+    assert done['accepted'] == n and done['closed'] == n
+    assert fds() == before
+
+
+def test_direct_holds_more_connections_than_the_process_descriptor_limit():
+    n = 400
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    limit = 150
+
+    async def main():
+        resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+        try:
+            ring = Uring(direct=True, table_size=100, max_connections=n + 20, headroom=64, accept_depth=8)
+            sock, port = await serve_echo(ring, Echo)
+            proc = hold(port, n, 1.5)
+            line = await t.spawn_blocking(proc.stdout.readline)
+            stats = ring.stats()
+            open_now = ring.open_connections()
+            fd_count = fds()
+            await t.spawn_blocking(proc.wait)
+            for _ in range(500):
+                if ring.open_connections() == 0:
+                    break
+                await t.sleep(0.01)
+            after = ring.stats()
+            ring.close()
+            sock.close()
+            return line, stats, open_now, fd_count, after
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+    line, stats, open_now, fd_count, after = run(main)
+    assert line.strip() == f'ECHOED {n}'
+    assert open_now == n and stats['table_used'] == n and stats['rings'] == 5
+    assert fd_count < limit
+    assert after['table_used'] == 0 and after['rejected'] == 0 and after['accept_errors'] == 0
+
+
+def test_direct_full_tables_stop_accepting_and_nobody_is_reset():
+    total = 300
+    results = []
+    lock = threading.Lock()
+
+    class Reply:
+        def __init__(self, tr):
+            self.tr = tr
+
+        def data_received(self, data):
+            self.tr.write(b'ok')
+
+    def one(port):
+        try:
+            with socket.create_connection((HOST, port), timeout=30) as c:
+                c.sendall(b'x')
+                got = c.recv(10)
+                time.sleep(0.1)
+            with lock:
+                results.append(got)
+        except OSError as exc:
+            with lock:
+                results.append(exc)
+
+    def flood(port):
+        threads = [threading.Thread(target=one, args=(port,)) for _ in range(total)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+
+    async def main():
+        ring = Uring(direct=True, table_size=16, max_connections=40, headroom=16, accept_depth=8, resume_gap=4)
+        sock, port = await serve_echo(ring, Reply)
+        await t.spawn_blocking(flood, port)
+        stats = ring.stats()
+        ring.close()
+        sock.close()
+        return stats
+
+    stats = run(main)
+    assert results == [b'ok'] * total
+    assert stats['rejected'] == 0 and stats['accept_errors'] == 0 and stats['accept_pauses'] > 0
+    assert stats['accepted'] == total and stats['table_used'] == 0
+    assert stats['peak_open'] <= 40 + 8
+
+
+def test_direct_slots_are_reused_across_churn_and_close_releases_them():
+    rounds = 600
+
+    def churn(port):
+        for i in range(rounds):
+            with socket.create_connection((HOST, port)) as c:
+                c.sendall(b'a%d' % i)
+                assert recv_exact(c, len(b'a%d' % i)) == b'a%d' % i
+
+    async def main():
+        ring = Uring(direct=True, table_size=8, max_connections=10, headroom=16, accept_depth=4)
+        sock, port = await serve_echo(ring, Echo)
+        await t.spawn_blocking(churn, port)
+        for _ in range(300):
+            if ring.open_connections() == 0:
+                break
+            await t.sleep(0.01)
+        stats = ring.stats()
+        ring.close()
+        sock.close()
+        return stats
+
+    stats = run(main)
+    assert stats['accepted'] == rounds and stats['closed'] == rounds and stats['table_used'] == 0
+    assert stats['rejected'] == 0 and stats['callback_errors'] == 0
+
+
+def test_direct_streams_work_and_server_close_releases_slots():
+    before = fds()
+
+    async def handler(stream):
+        data = await stream.recv(64)
+        await stream.send_all(data[::-1])
+
+    def clients(port):
+        socks = [socket.create_connection((HOST, port)) for _ in range(70)]
+        for i, c in enumerate(socks):
+            c.sendall(b'abc%d' % i)
+        for i, c in enumerate(socks):
+            want = (b'abc%d' % i)[::-1]
+            assert recv_exact(c, len(want)) == want
+            assert c.recv(10) == b''
+        for c in socks:
+            c.close()
+
+    async def main():
+        ring = Uring(direct=True, table_size=64, max_connections=100, headroom=16, accept_depth=8)
+        server = await Served(ring, handler).start()
+        await t.spawn_blocking(clients, server.port)
+        await server.idle(70)
+        stats = ring.stats()
+        await server.stop()
+        return server, stats
+
+    server, stats = run(main)
+    assert server.errors == [] and stats['rejected'] == 0
+    assert stats['table_used'] == 0 and stats['rings'] == 2 and stats['streams_accepted'] == 70
+    assert fds() == before
+
+
+def test_direct_close_with_open_connections_ends_them_and_releases_the_tables():
+    clients = []
+
+    def connect(port):
+        for _ in range(100):
+            clients.append(socket.create_connection((HOST, port)))
+        for c in clients:
+            c.sendall(b'x')
+        for c in clients:
+            assert recv_exact(c, 1) == b'x'
+
+    def drained():
+        out = []
+        for c in clients:
+            c.settimeout(5)
+            out.append(c.recv(10))
+            c.close()
+        return out
+
+    async def main():
+        ring = Uring(**DIRECT)
+        sock, port = await serve_echo(ring, Echo)
+        await t.spawn_blocking(connect, port)
+        ring.close()
+        sock.close()
+        return await t.spawn_blocking(drained)
+
+    assert run(main) == [b''] * 100
+
+
+def test_direct_refuses_a_table_larger_than_the_descriptor_limit_and_needs_deferred_work():
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+
+    async def main():
+        with pytest.raises(ValueError, match='RLIMIT_NOFILE'):
+            Uring(direct=True, table_size=soft + 1, max_connections=100, headroom=16, accept_depth=8)
+        with pytest.raises(ValueError, match='defer_taskrun'):
+            Uring(direct=True, defer_taskrun=False, table_size=64, max_connections=100, headroom=16, accept_depth=8)
+        with pytest.raises(ValueError, match='rings'):
+            Uring(direct=True, table_size=64, max_connections=64 * 20, headroom=16, accept_depth=8)
+        with pytest.raises(ValueError, match='twice'):
+            Uring(direct=True, table_size=8, max_connections=10, headroom=16, accept_depth=8)
+        ring = Uring(direct=True, table_size=64, max_connections=100, headroom=16, accept_depth=8)
+        ring.close()
+        return True
+
+    assert run(main)
+
+
+def test_direct_default_table_follows_the_soft_descriptor_limit():
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+
+    async def main():
+        resource.setrlimit(resource.RLIMIT_NOFILE, (4096, hard))
+        try:
+            ring = Uring(direct=True, max_connections=5000, headroom=64, accept_depth=8)
+            stats = ring.stats()
+            ring.close()
+            return stats
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+    stats = run(main)
+    assert stats['rings'] == 2 and stats['table_slots'] == 2 * 4096
+
+
+def test_direct_a_connection_on_a_later_ring_wakes_a_sleeping_loop():
+    answered = []
+
+    def clients(port):
+        idle = [socket.create_connection((HOST, port)) for _ in range(70)]
+        last = idle[-1]
+        time.sleep(0.5)
+        start = time.monotonic()
+        last.sendall(b'wake')
+        assert recv_exact(last, 4) == b'wake'
+        answered.append(time.monotonic() - start)
+        for c in idle:
+            c.close()
+
+    async def main():
+        ring = Uring(**DIRECT)
+        sock, port = await serve_echo(ring, Echo)
+        await t.spawn_blocking(clients, port)
+        stats = ring.stats()
+        ring.close()
+        sock.close()
+        return stats
+
+    stats = run(main)
+    assert stats['rings'] == 3 and answered and answered[0] < 0.25

@@ -50,8 +50,8 @@ use pyo3::{
 };
 use raw::{
     ACCEPT_MULTISHOT, BufRing, CQE_F_BUFFER, CQE_F_MORE, Cqe, OP_ACCEPT, OP_ASYNC_CANCEL, OP_CLOSE, OP_POLL_ADD, OP_RECV,
-    OP_SEND, OP_SHUTDOWN, Options, POLL_ADD_MULTI, RECV_MULTISHOT, Raw, SQE_BUFFER_SELECT, SQE_IO_HARDLINK, SQE_IO_LINK,
-    Sqe,
+    OP_SEND, OP_SHUTDOWN, Options, POLL_ADD_MULTI, RECV_MULTISHOT, Raw, SQE_BUFFER_SELECT, SQE_FIXED_FILE, SQE_IO_HARDLINK,
+    SQE_IO_LINK, Sqe,
 };
 
 const T_ACCEPT: u64 = 1;
@@ -61,7 +61,9 @@ const T_SHUTDOWN: u64 = 4;
 const T_CLOSE: u64 = 5;
 const T_CANCEL: u64 = 6;
 const T_MIO: u64 = 7;
+const T_RWAKE: u64 = 8;
 const BGID: u16 = 1;
+const MAX_RINGS: u32 = 16;
 const RETRY_ACCEPT_AFTER: Duration = Duration::from_millis(50);
 
 #[inline]
@@ -81,6 +83,9 @@ struct Config {
     wait_min: u32,
     //: connections that stay idle this long are closed. `None` costs nothing.
     idle_timeout: Option<Duration>,
+    //: accepted sockets are direct descriptors in each ring's fixed-file table, not process
+    //  descriptors. `Conn::fd` then holds the index in the table of `Conn::ring`.
+    direct: bool,
 }
 
 #[derive(Default, Clone)]
@@ -132,6 +137,8 @@ struct Listener {
     wanted: bool,
     closed: bool,
     inflight: u32,
+    //: accept entries in flight on each ring (direct mode only ever uses more than ring 0)
+    per_ring: Vec<u32>,
     cancel_sent: bool,
 }
 
@@ -139,6 +146,8 @@ struct Listener {
 struct Conn {
     used: bool,
     fd: RawFd,
+    //: the ring that owns this connection's descriptor
+    ring: u8,
     gn: u32,
     //: kernel entries that have not completed yet
     inflight: u16,
@@ -201,10 +210,36 @@ struct Group {
     e: [Sqe; 3],
 }
 
-struct Inner {
+/// One io_uring instance. Ring 0 carries the runtime wakeup. In direct mode more rings exist
+/// because a fixed-file table cannot hold more entries than the soft RLIMIT_NOFILE (checked in
+/// io_sqe_files_register), so each ring holds that many connections at most.
+struct RingState {
     // Field order matters: the ring closes before the buffers it points into unmap.
     raw: Raw,
     bufs: BufRing,
+    backlog: VecDeque<Group>,
+    //: rings after the first: the eventfd the kernel signals when deferred work is queued
+    efd: RawFd,
+    wake: bool,
+    wake_armed: bool,
+    //: slots in the fixed-file table, and how many hold a socket or a close not yet finished
+    table: u32,
+    used: u32,
+    //: accept entries in flight on this ring
+    accepts: u32,
+}
+
+impl Drop for RingState {
+    fn drop(&mut self) {
+        if self.efd >= 0 {
+            // SAFETY: the eventfd was created by this ring state and is closed once.
+            unsafe { libc::close(self.efd) };
+        }
+    }
+}
+
+struct Inner {
+    rings: Vec<RingState>,
     cfg: Config,
     mio_fd: RawFd,
     mio_armed: bool,
@@ -215,7 +250,6 @@ struct Inner {
     listeners: Vec<Listener>,
     accept_paused: bool,
     accept_retry_at: Option<Instant>,
-    backlog: VecDeque<Group>,
     starved: Vec<(u32, u32)>,
     notes: Vec<(u32, u32, Note)>,
     graveyard: Vec<Py<PyAny>>,
@@ -264,14 +298,15 @@ fn with<R>(f: impl FnOnce(&mut Inner) -> R) -> PyResult<R> {
 
 impl Inner {
     fn sqe(&mut self, e: Sqe) {
-        self.push_group(&[e]);
+        self.push_group(0, &[e]);
     }
 
-    fn push_group(&mut self, entries: &[Sqe]) {
+    fn push_group(&mut self, ring: usize, entries: &[Sqe]) {
         self.stats.sqes += entries.len() as u64;
-        if self.backlog.is_empty() && self.raw.room() as usize >= entries.len() {
+        let r = &mut self.rings[ring];
+        if r.backlog.is_empty() && r.raw.room() as usize >= entries.len() {
             for e in entries {
-                self.raw.push(*e);
+                r.raw.push(*e);
             }
         } else {
             //: a linked chain must not be split, and order must hold, so wait in software
@@ -281,18 +316,46 @@ impl Inner {
                 e: [Sqe::default(); 3],
             };
             g.e[..entries.len()].copy_from_slice(entries);
-            self.backlog.push_back(g);
+            r.backlog.push_back(g);
         }
     }
 
-    fn refill_from_backlog(&mut self) {
-        while let Some(g) = self.backlog.front() {
-            if (self.raw.room() as usize) < g.n as usize {
+    fn refill_from_backlog(&mut self, ring: usize) {
+        let r = &mut self.rings[ring];
+        while let Some(g) = r.backlog.front() {
+            if (r.raw.room() as usize) < g.n as usize {
                 break;
             }
-            let g = self.backlog.pop_front().unwrap();
+            let g = r.backlog.pop_front().unwrap();
             for e in &g.e[..g.n as usize] {
-                self.raw.push(*e);
+                r.raw.push(*e);
+            }
+        }
+    }
+
+    /// The flag that makes an entry address a direct descriptor instead of a process one.
+    fn fixed(&self) -> u8 {
+        if self.cfg.direct { SQE_FIXED_FILE } else { 0 }
+    }
+
+    /// Close entry for a connection's descriptor. A direct descriptor is closed by index and
+    /// the entry itself must not carry the fixed-file flag (io_close_prep refuses it).
+    fn close_sqe(&self, fd: RawFd, gn: u32, slot: u32) -> Sqe {
+        let user_data = tag(T_CLOSE, gn, slot);
+        if self.cfg.direct {
+            Sqe {
+                opcode: OP_CLOSE,
+                fd: 0,
+                file_index: fd + 1,
+                user_data,
+                ..Default::default()
+            }
+        } else {
+            Sqe {
+                opcode: OP_CLOSE,
+                fd,
+                user_data,
+                ..Default::default()
             }
         }
     }
@@ -317,6 +380,7 @@ impl Inner {
 
     fn arm_recv(&mut self, slot: u32) {
         let multishot = self.cfg.multishot;
+        let fixed = self.fixed();
         let c = &mut self.conns[slot as usize];
         if !c.used || c.recv_armed || c.paused || c.closing || c.dead || c.eof {
             return;
@@ -327,9 +391,10 @@ impl Inner {
         }
         c.recv_armed = true;
         c.inflight += 1;
+        let ring = c.ring as usize;
         let e = Sqe {
             opcode: OP_RECV,
-            flags: SQE_BUFFER_SELECT,
+            flags: SQE_BUFFER_SELECT | fixed,
             ioprio: if multishot && !c.stream { RECV_MULTISHOT } else { 0 },
             fd: c.fd,
             len: if c.stream { c.want } else { 0 },
@@ -337,12 +402,13 @@ impl Inner {
             buf_group: BGID,
             ..Default::default()
         };
-        self.sqe(e);
+        self.push_group(ring, &[e]);
     }
 
     /// Queue the next piece of the send queue. A closing connection whose last piece goes
     /// out is chained to its shutdown and close, which saves a loop turn.
     fn pump_send(&mut self, slot: u32) {
+        let fixed = self.fixed();
         let c = &mut self.conns[slot as usize];
         if !c.used || c.sending || c.dead {
             return;
@@ -355,9 +421,10 @@ impl Inner {
         let link = c.closing && c.q.len() == 1 && !c.chain_sent;
         c.sending = true;
         c.inflight += 1;
-        let (fd, gn) = (c.fd, c.gn);
+        let (fd, gn, ring) = (c.fd, c.gn, c.ring as usize);
         let mut send = Sqe {
             opcode: OP_SEND,
+            flags: fixed,
             fd,
             addr,
             len: n as u32,
@@ -366,32 +433,27 @@ impl Inner {
             ..Default::default()
         };
         if !link {
-            self.sqe(send);
+            self.push_group(ring, &[send]);
             return;
         }
-        send.flags = SQE_IO_LINK;
+        send.flags = fixed | SQE_IO_LINK;
         let c = &mut self.conns[slot as usize];
         c.chain_sent = true;
         let shut = c.recv_armed;
         c.inflight += 1 + u16::from(shut);
-        let close = Sqe {
-            opcode: OP_CLOSE,
-            fd,
-            user_data: tag(T_CLOSE, gn, slot),
-            ..Default::default()
-        };
+        let close = self.close_sqe(fd, gn, slot);
         if shut {
             let shutdown = Sqe {
                 opcode: OP_SHUTDOWN,
-                flags: SQE_IO_HARDLINK,
+                flags: fixed | SQE_IO_HARDLINK,
                 fd,
                 len: libc::SHUT_RDWR as u32,
                 user_data: tag(T_SHUTDOWN, gn, slot),
                 ..Default::default()
             };
-            self.push_group(&[send, shutdown, close]);
+            self.push_group(ring, &[send, shutdown, close]);
         } else {
-            self.push_group(&[send, close]);
+            self.push_group(ring, &[send, close]);
         }
     }
 
@@ -402,27 +464,22 @@ impl Inner {
             return;
         }
         c.chain_sent = true;
-        let (fd, gn) = (c.fd, c.gn);
+        let (fd, gn, ring) = (c.fd, c.gn, c.ring as usize);
         let shut = c.recv_armed || c.sending;
         c.inflight += 1 + u16::from(shut);
-        let close = Sqe {
-            opcode: OP_CLOSE,
-            fd,
-            user_data: tag(T_CLOSE, gn, slot),
-            ..Default::default()
-        };
+        let close = self.close_sqe(fd, gn, slot);
         if shut {
             let shutdown = Sqe {
                 opcode: OP_SHUTDOWN,
-                flags: SQE_IO_HARDLINK,
+                flags: self.fixed() | SQE_IO_HARDLINK,
                 fd,
                 len: libc::SHUT_RDWR as u32,
                 user_data: tag(T_SHUTDOWN, gn, slot),
                 ..Default::default()
             };
-            self.push_group(&[shutdown, close]);
+            self.push_group(ring, &[shutdown, close]);
         } else {
-            self.push_group(&[close]);
+            self.push_group(ring, &[close]);
         }
     }
 
@@ -460,14 +517,19 @@ impl Inner {
             //: a graceful close chained behind a send that may never finish: cut the send
             c.shutdown_sent = true;
             c.inflight += 1;
-            let (fd, gn) = (c.fd, c.gn);
-            self.sqe(Sqe {
-                opcode: OP_SHUTDOWN,
-                fd,
-                len: libc::SHUT_RDWR as u32,
-                user_data: tag(T_SHUTDOWN, gn, slot),
-                ..Default::default()
-            });
+            let (fd, gn, ring) = (c.fd, c.gn, c.ring as usize);
+            let flags = self.fixed();
+            self.push_group(
+                ring,
+                &[Sqe {
+                    opcode: OP_SHUTDOWN,
+                    flags,
+                    fd,
+                    len: libc::SHUT_RDWR as u32,
+                    user_data: tag(T_SHUTDOWN, gn, slot),
+                    ..Default::default()
+                }],
+            );
         }
         self.start_close_chain(slot);
     }
@@ -542,6 +604,26 @@ impl Inner {
         self.sync_accepts();
     }
 
+    fn release_slot(&mut self, ring: usize) {
+        let r = &mut self.rings[ring];
+        r.used = r.used.saturating_sub(1);
+        self.sync_accepts();
+    }
+
+    /// Ask ring 0 to tell us when ring `k` has deferred work, through the ring's eventfd.
+    fn arm_wake(&mut self, k: usize) {
+        self.rings[k].wake_armed = true;
+        let efd = self.rings[k].efd;
+        self.sqe(Sqe {
+            opcode: OP_POLL_ADD,
+            fd: efd,
+            op_flags: libc::POLLIN as u32,
+            len: POLL_ADD_MULTI,
+            user_data: tag(T_RWAKE, 0, k as u32),
+            ..Default::default()
+        });
+    }
+
     fn accept_allowed(&self) -> bool {
         !self.accept_paused && self.accept_retry_at.is_none()
     }
@@ -549,8 +631,9 @@ impl Inner {
     fn sync_accepts(&mut self) {
         let allowed = self.accept_allowed();
         let depth = self.cfg.accept_depth;
+        let direct = self.cfg.direct;
         for i in 0..self.listeners.len() {
-            let l = &mut self.listeners[i];
+            let l = &self.listeners[i];
             let want = l.wanted && !l.closed && allowed;
             if want {
                 //: a multishot accept keeps taking connections off the backlog without
@@ -558,28 +641,70 @@ impl Inner {
                 //  of single-shot accepts bounds the overshoot by that number.
                 let target = depth.max(1);
                 let fd = l.fd;
-                while self.listeners[i].inflight < target {
-                    self.listeners[i].inflight += 1;
-                    self.sqe(Sqe {
-                        opcode: OP_ACCEPT,
-                        ioprio: if depth == 0 { ACCEPT_MULTISHOT } else { 0 },
-                        fd,
-                        op_flags: libc::SOCK_CLOEXEC as u32,
-                        user_data: tag(T_ACCEPT, 0, i as u32),
-                        ..Default::default()
-                    });
+                if !direct {
+                    while self.listeners[i].inflight < target {
+                        self.listeners[i].inflight += 1;
+                        self.listeners[i].per_ring[0] += 1;
+                        self.sqe(Sqe {
+                            opcode: OP_ACCEPT,
+                            ioprio: if depth == 0 { ACCEPT_MULTISHOT } else { 0 },
+                            fd,
+                            op_flags: libc::SOCK_CLOEXEC as u32,
+                            user_data: tag(T_ACCEPT, 0, i as u32),
+                            ..Default::default()
+                        });
+                    }
+                    continue;
                 }
-            } else if !want && l.inflight > 0 && !l.cancel_sent {
-                l.cancel_sent = true;
-                self.sqe(Sqe {
-                    opcode: OP_ASYNC_CANCEL,
-                    fd: -1,
-                    addr: tag(T_ACCEPT, 0, i as u32),
-                    //: IORING_ASYNC_CANCEL_ALL
-                    op_flags: 1,
-                    user_data: tag(T_CANCEL, 0, u32::MAX),
-                    ..Default::default()
-                });
+                //: an accept that finds the table full has already taken the connection off the
+                //  listen queue, and the kernel can only reset it. So an accept is armed on a
+                //  ring only while the ring has more free slots than accepts in flight, which
+                //  makes that impossible. The lowest ring with room takes the accepts, and the
+                //  next ring only gets them once the lower ones are spoken for.
+                for k in 0..self.rings.len() {
+                    while self.listeners[i].inflight < target {
+                        let ring = &self.rings[k];
+                        if ring.accepts >= ring.table.saturating_sub(ring.used) {
+                            break;
+                        }
+                        self.listeners[i].inflight += 1;
+                        self.listeners[i].per_ring[k] += 1;
+                        self.rings[k].accepts += 1;
+                        self.push_group(
+                            k,
+                            &[Sqe {
+                                opcode: OP_ACCEPT,
+                                fd,
+                                file_index: -1,
+                                user_data: tag(T_ACCEPT, 0, i as u32),
+                                ..Default::default()
+                            }],
+                        );
+                    }
+                    let ring = &self.rings[k];
+                    if ring.accepts < ring.table.saturating_sub(ring.used) {
+                        break;
+                    }
+                }
+            } else if self.listeners[i].inflight > 0 && !self.listeners[i].cancel_sent {
+                self.listeners[i].cancel_sent = true;
+                for k in 0..self.rings.len() {
+                    if self.listeners[i].per_ring[k] == 0 {
+                        continue;
+                    }
+                    self.push_group(
+                        k,
+                        &[Sqe {
+                            opcode: OP_ASYNC_CANCEL,
+                            fd: -1,
+                            addr: tag(T_ACCEPT, 0, i as u32),
+                            //: IORING_ASYNC_CANCEL_ALL
+                            op_flags: 1,
+                            user_data: tag(T_CANCEL, 0, u32::MAX),
+                            ..Default::default()
+                        }],
+                    );
+                }
             }
         }
     }

@@ -155,7 +155,8 @@ impl Uring {
     #[pyo3(signature = (
         entries = 4096, cq_entries = 65536, buffers = 4096, buffer_size = 1024, multishot = false,
         defer_taskrun = true, max_connections = 60_000, accept_depth = 64, headroom = 2048, resume_gap = None,
-        high_water = 262_144, low_water = 65_536, cqe_budget = 4096, wait_min = 1, idle_timeout = None
+        high_water = 262_144, low_water = 65_536, cqe_budget = 4096, wait_min = 1, idle_timeout = None,
+        direct = false, table_size = None
     ))]
     fn new(
         py: Python<'_>,
@@ -174,6 +175,8 @@ impl Uring {
         cqe_budget: usize,
         wait_min: u32,
         idle_timeout: Option<f64>,
+        direct: bool,
+        table_size: Option<u32>,
     ) -> PyResult<Self> {
         if active() {
             return Err(PyRuntimeError::new_err("this thread already has an io_uring transport"));
@@ -190,14 +193,74 @@ impl Uring {
         let mio_fd = runtime.current_thread_io_fd().ok_or_else(|| {
             PyRuntimeError::new_err("the io_uring transport needs the running current-thread runtime; call it from a coroutine")
         })?;
-        let raw = Raw::open(&Options {
-            entries,
-            cq_entries,
-            defer_taskrun,
-        })
-        .map_err(io_err)?;
-        let bufs = BufRing::new(raw.fd, buffers, buffer_size, BGID).map_err(io_err)?;
         let slots = max_connections + headroom;
+        let (table, nrings) = if direct {
+            if !defer_taskrun {
+                return Err(PyValueError::new_err(
+                    "direct descriptors need defer_taskrun: the extra rings are woken through their eventfd, which only deferred work signals",
+                ));
+            }
+            let soft = nofile_soft().map_err(io_err)?;
+            let table = table_size.unwrap_or_else(|| soft.min(1 << 20));
+            if table < 1 || table > 1 << 20 {
+                return Err(PyValueError::new_err("table_size must be between 1 and 1048576"));
+            }
+            if table > soft {
+                return Err(PyValueError::new_err(format!(
+                    "table_size {table} is above the soft RLIMIT_NOFILE ({soft}); the kernel refuses a fixed-file table larger than that, so lower table_size and let more rings carry the connections"
+                )));
+            }
+            if table < accept_depth.max(1) * 2 {
+                return Err(PyValueError::new_err("table_size must be at least twice accept_depth"));
+            }
+            let nrings = slots.div_ceil(table);
+            if nrings > MAX_RINGS {
+                return Err(PyValueError::new_err(format!(
+                    "{slots} connection slots need {nrings} rings of {table} entries, and at most {MAX_RINGS} are allowed"
+                )));
+            }
+            (table, nrings)
+        } else {
+            (0, 1)
+        };
+        let mut rings = Vec::new();
+        for k in 0..nrings {
+            let raw = Raw::open(&Options {
+                entries,
+                cq_entries,
+                defer_taskrun,
+            })
+            .map_err(io_err)?;
+            let bufs = BufRing::new(raw.fd, buffers, buffer_size, BGID).map_err(io_err)?;
+            let mut efd = -1;
+            if direct {
+                raw.register_files_sparse(table).map_err(|e| {
+                    PyOSError::new_err((e.raw_os_error().unwrap_or(0), format!("registering a fixed-file table of {table} entries: {e}")))
+                })?;
+                if k > 0 {
+                    // SAFETY: plain eventfd creation, checked below.
+                    efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+                    if efd < 0 {
+                        return Err(io_err(io::Error::last_os_error()));
+                    }
+                }
+            }
+            let ring = RingState {
+                raw,
+                bufs,
+                backlog: VecDeque::new(),
+                efd,
+                wake: false,
+                wake_armed: false,
+                table,
+                used: 0,
+                accepts: 0,
+            };
+            if efd >= 0 {
+                ring.raw.register_eventfd(efd).map_err(io_err)?;
+            }
+            rings.push(ring);
+        }
         let cfg = Config {
             multishot,
             max_connections,
@@ -208,12 +271,12 @@ impl Uring {
             cqe_budget,
             wait_min,
             idle_timeout,
+            direct,
         };
         let mut conns = Vec::new();
         conns.resize_with(slots as usize, Conn::default);
         let mut inner = Box::new(Inner {
-            raw,
-            bufs,
+            rings,
             cfg,
             mio_fd,
             mio_armed: false,
@@ -224,7 +287,6 @@ impl Uring {
             listeners: Vec::new(),
             accept_paused: false,
             accept_retry_at: None,
-            backlog: VecDeque::new(),
             starved: Vec::new(),
             notes: Vec::new(),
             graveyard: Vec::new(),
@@ -253,10 +315,15 @@ impl Uring {
                 wanted: true,
                 closed: false,
                 inflight: 0,
+                per_ring: Vec::new(),
                 cancel_sent: false,
             });
         }
         with(|r| {
+            let nrings = r.rings.len();
+            for l in &mut listeners {
+                l.per_ring = vec![0; nrings];
+            }
             let total = (r.listeners.len() + listeners.len()) as u32 * r.cfg.accept_depth;
             let headroom = r.conns.len() as u32 - r.cfg.max_connections;
             if total > headroom {
@@ -307,6 +374,7 @@ impl Uring {
                     wanted: true,
                     closed: false,
                     inflight: 0,
+                    per_ring: vec![0; r.rings.len()],
                     cancel_sent: false,
                 });
             }
@@ -338,7 +406,14 @@ pub(crate) fn ring_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
 }
 
 fn collect_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
-        let (s, open, overflow, backlog) = with(|r| (r.stats.clone(), r.open, r.raw.overflow_count(), r.backlog.len()))?;
+        let (s, open, overflow, backlog) = with(|r| {
+            (
+                r.stats.clone(),
+                r.open,
+                r.rings.iter().map(|g| g.raw.overflow_count()).sum::<u32>(),
+                r.rings.iter().map(|g| g.backlog.len()).sum::<usize>(),
+            )
+        })?;
         let d = PyDict::new(py);
         d.set_item("enters", s.enters)?;
         d.set_item("blocking_enters", s.blocking_enters)?;
@@ -379,11 +454,27 @@ fn collect_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
                 ("send_queue_entries", queued),
                 ("ready_unread", ready),
                 ("accept_queue", r.acceptors.iter().map(|a| a.queue.len()).sum()),
+                ("rings", r.rings.len()),
+                ("table_slots", r.rings.iter().map(|g| g.table as usize).sum()),
+                ("table_used", r.rings.iter().map(|g| g.used as usize).sum()),
             ]
         })?
         .into_iter()
         .try_for_each(|(k, v)| d.set_item(k, v))?;
         Ok(d)
+}
+
+/// The soft RLIMIT_NOFILE, which bounds a fixed-file table.
+fn nofile_soft() -> io::Result<u32> {
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: rl is valid storage for getrlimit.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut rl) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(rl.rlim_cur.min(u32::MAX as libc::rlim_t) as u32)
 }
 
 fn io_err(err: io::Error) -> PyErr {

@@ -121,15 +121,30 @@ class UringListener:
 
 
 async def listen(
-    port: int, *, host: str, max_connections: int = 60_000, idle_timeout: float | None = None
+    port: int,
+    *,
+    host: str,
+    max_connections: int = 60_000,
+    idle_timeout: float | None = None,
+    direct: bool = False,
+    table_size: int | None = None,
 ) -> list[UringListener]:
     """Create this thread's ring and listen on it. One listener serves every address of the host.
+
+    With ``direct=True`` accepted sockets are io_uring direct descriptors: they live in fixed-file tables
+    of the rings, not in the process descriptor table, so ``max_connections`` may exceed ``RLIMIT_NOFILE``.
+    The kernel refuses a table larger than the soft ``RLIMIT_NOFILE`` (io_sqe_files_register), so each ring
+    holds at most that many connections and rings are added to reach ``max_connections`` (``table_size``
+    sets the entries per ring; it defaults to the soft limit). Accepting stops, nothing is reset, when every
+    table is full or ``max_connections`` is open.
 
     Raises RuntimeError if the kernel has no usable io_uring, if the runtime is not the current-thread
     runtime, or if this thread already has a ring. Close the listener last, after its streams.
     """
     try:
-        ring = Uring(max_connections=max_connections, idle_timeout=idle_timeout)
+        ring = Uring(
+            max_connections=max_connections, idle_timeout=idle_timeout, direct=direct, table_size=table_size
+        )
     except OSError as exc:
         raise RuntimeError(f'io_uring is not available here: {exc}') from exc
     try:

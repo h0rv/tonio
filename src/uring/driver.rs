@@ -55,17 +55,29 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
         if !r.mio_armed {
             r.arm_mio();
         }
-        r.refill_from_backlog();
-        r.raw.publish();
-        let overflowed = r.raw.cq_overflowed();
+        for k in 1..r.rings.len() {
+            if !r.rings[k].wake_armed {
+                r.arm_wake(k);
+            }
+        }
+        let mut overflowed = false;
+        let mut others = false;
+        for k in 0..r.rings.len() {
+            r.refill_from_backlog(k);
+            let ring = &r.rings[k];
+            ring.raw.publish();
+            overflowed |= ring.raw.cq_overflowed();
+            others |= !ring.backlog.is_empty();
+            others |= k > 0 && (ring.raw.pending() > 0 || ring.wake || ring.raw.cq_ready());
+        }
         if overflowed {
             r.stats.overflow_turns += 1;
         }
         let busy = delivered
             || timeout == Some(Duration::ZERO)
-            || r.raw.cq_ready()
+            || r.rings[0].raw.cq_ready()
             || r.mio_pending
-            || !r.backlog.is_empty()
+            || others
             || !r.starved.is_empty()
             || overflowed;
         let limit = match (timeout, r.timeout()) {
@@ -79,12 +91,15 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
         };
         r.stats.enters += 1;
         Prep {
-            fd: r.raw.fd,
-            to_submit: r.raw.pending(),
+            fd: r.rings[0].raw.fd,
+            to_submit: r.rings[0].raw.pending(),
             min_complete: if busy { 0 } else { r.cfg.wait_min },
             ns: if busy { None } else { limit.map(|d| d.as_nanos().max(1) as u64) },
         }
     });
+    //: the other rings submit first and without waiting. Their completions reach this thread
+    //  through the eventfd poll on ring 0, so the wait below cannot sleep through them.
+    enter_others();
     let result = if prep.min_complete > 0 {
         inner(|r| r.stats.blocking_enters += 1);
         py.detach(|| enter_raw(prep.fd, prep.to_submit, prep.min_complete, prep.ns))
@@ -105,41 +120,17 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
         }
     });
     let budget = inner(|r| r.cfg.cqe_budget);
-    let mut handled = 0usize;
-    let mut batch = [Cqe {
-        user_data: 0,
-        res: 0,
-        flags: 0,
-    }; 256];
-    while handled < budget {
-        let n = inner(|r| {
-            let mut n = 0;
-            while n < batch.len() {
-                match r.raw.peek() {
-                    Some(c) => {
-                        batch[n] = c;
-                        n += 1;
-                    }
-                    None => break,
-                }
-            }
-            r.raw.release_cq();
-            r.stats.cqes += n as u64;
-            n
-        });
-        if n == 0 {
-            break;
+    drain(py, 0, budget);
+    //: ring 0's completions may have raised a wakeup flag for another ring
+    if enter_others() {
+        for k in 1..inner(|r| r.rings.len()) {
+            drain(py, k, budget);
         }
-        handled += n;
-        for cqe in &batch[..n] {
-            dispatch(py, *cqe);
-        }
-        inner(|r| r.bufs.publish());
     }
     inner(|r| {
-        r.bufs.publish();
+        let half = r.rings[0].bufs.count() as usize / 2;
         //: bounded so that a burst cannot dry the buffers again
-        let take = r.starved.len().min(r.bufs.count() as usize / 2);
+        let take = r.starved.len().min(half);
         let again: Vec<_> = r.starved.drain(..take).collect();
         for (slot, gn) in again {
             if r.conns[slot as usize].gn & 0xFF_FFFF == gn {
@@ -152,21 +143,86 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
     Ok(inner(|r| std::mem::take(&mut r.mio_pending)))
 }
 
+/// Enter every ring after the first that has entries to submit, a wakeup flag or completions
+/// waiting, without blocking. Returns whether any ring needs its completions drained.
+fn enter_others() -> bool {
+    let todo: Vec<(RawFd, u32)> = inner(|r| {
+        let mut v = Vec::new();
+        for k in 1..r.rings.len() {
+            r.refill_from_backlog(k);
+            let ring = &mut r.rings[k];
+            ring.raw.publish();
+            if ring.raw.pending() > 0 || ring.wake || ring.raw.cq_ready() {
+                ring.wake = false;
+                v.push((ring.raw.fd, ring.raw.pending()));
+            }
+        }
+        v
+    });
+    let any = !todo.is_empty();
+    for (fd, n) in todo {
+        //: EBUSY means completions are waiting, and the drain below takes them
+        let _ = enter_raw(fd, n, 0, None);
+    }
+    any
+}
+
+/// Take up to `budget` completions of one ring and run their handlers.
+fn drain(py: Python<'_>, ring: usize, budget: usize) {
+    let mut handled = 0usize;
+    let mut batch = [Cqe {
+        user_data: 0,
+        res: 0,
+        flags: 0,
+    }; 256];
+    while handled < budget {
+        let n = inner(|r| {
+            let mut n = 0;
+            while n < batch.len() {
+                match r.rings[ring].raw.peek() {
+                    Some(c) => {
+                        batch[n] = c;
+                        n += 1;
+                    }
+                    None => break,
+                }
+            }
+            r.rings[ring].raw.release_cq();
+            r.stats.cqes += n as u64;
+            n
+        });
+        if n == 0 {
+            break;
+        }
+        handled += n;
+        for cqe in &batch[..n] {
+            dispatch(py, *cqe, ring);
+        }
+        inner(|r| r.rings[ring].bufs.publish());
+    }
+    inner(|r| r.rings[ring].bufs.publish());
+}
+
 /// The runtime read fewer events than its buffer holds, or exactly as many.
 pub(crate) fn mio_more(more: bool) {
     inner(|r| r.mio_pending |= more);
 }
 
-fn dispatch(py: Python<'_>, cqe: Cqe) {
+fn dispatch(py: Python<'_>, cqe: Cqe, ring: usize) {
     let op = cqe.user_data >> 56;
     let slot = cqe.user_data as u32;
     let gn = (cqe.user_data >> 32) as u32 & 0xFF_FFFF;
     match op {
-        T_RECV => recv_done(py, cqe, slot, gn),
+        T_RECV => recv_done(py, cqe, slot, gn, ring),
         T_SEND => send_done(cqe, slot, gn),
-        T_ACCEPT => accept_done(py, cqe, slot),
+        T_ACCEPT => accept_done(py, cqe, slot, ring),
         T_CLOSE | T_SHUTDOWN | T_CANCEL => inner(|r| {
             r.stats.cq_other += 1;
+            if op == T_CLOSE && slot == u32::MAX {
+                //: a direct descriptor closed without a connection: its table slot is free
+                r.release_slot(ring);
+                return;
+            }
             if slot as usize >= r.conns.len() || !r.conn_live(slot, gn) {
                 return;
             }
@@ -175,9 +231,22 @@ fn dispatch(py: Python<'_>, cqe: Cqe) {
             // Any close result ends the descriptor's life, except a chain cancelled by a
             // failed send, which the send handler re-issues.
             if op == T_CLOSE && cqe.res != -libc::ECANCELED {
+                let first = !c.fd_closed;
+                let owner = c.ring as usize;
                 c.fd_closed = true;
+                if first && r.cfg.direct {
+                    r.release_slot(owner);
+                }
             }
             r.maybe_free(slot);
+        }),
+        T_RWAKE => inner(|r| {
+            r.stats.mio_wakes += 1;
+            let ring = &mut r.rings[slot as usize];
+            ring.wake = true;
+            if cqe.flags & CQE_F_MORE == 0 {
+                ring.wake_armed = false;
+            }
         }),
         T_MIO => inner(|r| {
             r.stats.mio_wakes += 1;
@@ -197,7 +266,7 @@ enum Step {
     Lost(i32),
 }
 
-fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32) {
+fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize) {
     let more = cqe.flags & CQE_F_MORE != 0;
     let bid = (cqe.flags & CQE_F_BUFFER != 0).then_some((cqe.flags >> 16) as u16);
     let res = cqe.res;
@@ -205,7 +274,7 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32) {
         r.stats.cq_recv += 1;
         if !r.conn_live(slot, gn) {
             if let Some(b) = bid {
-                r.bufs.add(b);
+                r.rings[ring].bufs.add(b);
             }
             return Step::Skip;
         }
@@ -221,13 +290,13 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32) {
         if res > 0 {
             let Some(b) = bid else { return Step::Skip };
             if live {
-                return Step::Data(r.bufs.get(b, res as usize), res as usize, b);
+                return Step::Data(r.rings[ring].bufs.get(b, res as usize), res as usize, b);
             }
-            r.bufs.add(b);
+            r.rings[ring].bufs.add(b);
             return Step::Skip;
         }
         if let Some(b) = bid {
-            r.bufs.add(b);
+            r.rings[ring].bufs.add(b);
         }
         if res == 0 {
             if live {
@@ -261,7 +330,7 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32) {
         Step::Data(ptr, len, bid) => {
             // SAFETY: the kernel filled len bytes and the buffer is not handed back yet.
             let bytes = PyBytes::new(py, unsafe { std::slice::from_raw_parts(ptr, len) });
-            inner(|r| r.bufs.add(bid));
+            inner(|r| r.rings[ring].bufs.add(bid));
             let delivered = inner(|r| {
                 let now = r.now;
                 let idle = r.cfg.idle_timeout.is_some();
@@ -397,7 +466,7 @@ fn send_done(cqe: Cqe, slot: u32, gn: u32) {
     });
 }
 
-fn accept_done(py: Python<'_>, cqe: Cqe, li: u32) {
+fn accept_done(py: Python<'_>, cqe: Cqe, li: u32, ring: usize) {
     let more = cqe.flags & CQE_F_MORE != 0;
     let res = cqe.res;
     let fd = inner(|r| {
@@ -405,10 +474,17 @@ fn accept_done(py: Python<'_>, cqe: Cqe, li: u32) {
         let l = &mut r.listeners[li as usize];
         if !more {
             l.inflight -= 1;
+            l.per_ring[ring] = l.per_ring[ring].saturating_sub(1);
             l.cancel_sent = false;
+            if r.cfg.direct {
+                r.rings[ring].accepts = r.rings[ring].accepts.saturating_sub(1);
+            }
         }
         let mut accepted = None;
         if res >= 0 {
+            if r.cfg.direct {
+                r.rings[ring].used += 1;
+            }
             accepted = Some(res);
         } else {
             match -res {
@@ -426,11 +502,11 @@ fn accept_done(py: Python<'_>, cqe: Cqe, li: u32) {
         accepted
     });
     if let Some(fd) = fd {
-        new_connection(py, li, fd);
+        new_connection(py, li, fd, ring);
     }
 }
 
-fn new_connection(py: Python<'_>, li: u32, fd: RawFd) {
+fn new_connection(py: Python<'_>, li: u32, fd: RawFd, ring: usize) {
     let made = inner(|r| {
         let Some(slot) = r.next_slot() else {
             //: the spare slots are gone: this is the one case where a client is reset
@@ -441,6 +517,7 @@ fn new_connection(py: Python<'_>, li: u32, fd: RawFd) {
         let c = &mut r.conns[slot as usize];
         c.used = true;
         c.fd = fd;
+        c.ring = ring as u8;
         let gn = c.gn;
         r.open += 1;
         r.stats.peak_open = r.stats.peak_open.max(r.open as u64);
@@ -459,8 +536,22 @@ fn new_connection(py: Python<'_>, li: u32, fd: RawFd) {
         Some((slot, gn, target))
     });
     let Some((slot, gn, target)) = made else {
-        // SAFETY: fd is a socket this call owns.
-        unsafe { libc::close(fd) };
+        if inner(|r| r.cfg.direct) {
+            inner(|r| {
+                r.push_group(
+                    ring,
+                    &[Sqe {
+                        opcode: OP_CLOSE,
+                        file_index: fd + 1,
+                        user_data: tag(T_CLOSE, 0, u32::MAX),
+                        ..Default::default()
+                    }],
+                );
+            });
+        } else {
+            // SAFETY: fd is a socket this call owns.
+            unsafe { libc::close(fd) };
+        }
         return;
     };
     let factory = match target {
@@ -660,7 +751,7 @@ pub(crate) fn shutdown(py: Python<'_>) {
     //: anything still open after the deadline is closed directly
     inner(|r| {
         for c in &r.conns {
-            if c.used && !c.fd_closed {
+            if c.used && !c.fd_closed && !r.cfg.direct {
                 // SAFETY: the descriptor belongs to this ring and is closed once here.
                 unsafe { libc::close(c.fd) };
             }
