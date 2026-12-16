@@ -479,6 +479,13 @@ impl Inner {
             return;
         }
         c.closing = true;
+        if c.stream && (c.rd_waiting || c.wr_waiting) {
+            //: a parked reader or writer must fail with EBADF now, not when the flush ends
+            let gn = c.gn;
+            self.notes.push((slot, gn, Note::WakeRead));
+            self.notes.push((slot, gn, Note::WakeWrite));
+        }
+        let c = &mut self.conns[slot as usize];
         if c.q.is_empty() && !c.sending {
             self.finish_graceful(slot);
         } else if !c.sending {

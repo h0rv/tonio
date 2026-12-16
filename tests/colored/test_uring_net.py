@@ -1393,3 +1393,87 @@ def test_stream_admission_limit_and_accept_queue_stay_bounded():
     assert results == [b'ok'] * total
     assert server.errors == [] and stats['rejected'] == 0 and stats['accept_pauses'] > 0
     assert stats['peak_open'] <= 10 + 8
+
+
+def test_listen_function_gives_a_listener_with_port_accept_and_idempotent_close():
+    from tonio.colored.net.uring import listen
+
+    before = fds()
+
+    def client(port):
+        with socket.create_connection((HOST, port)) as c:
+            c.sendall(b'ping')
+            assert recv_exact(c, 4) == b'ping'
+            assert c.recv(10) == b''
+
+    async def main():
+        listeners = await listen(0, host=HOST)
+        (lst,) = listeners
+        assert isinstance(lst.port, int) and lst.port > 0
+        done = t.spawn_blocking(client, lst.port)
+
+        async def serve_one():
+            with await lst.accept() as stream:
+                await stream.send_all(await stream.recv())
+
+        await t.spawn(serve_one(), done)
+        lst.close()
+        lst.close()
+        again = await listen(0, host=HOST)
+        again[0].close()
+        return True
+
+    assert run(main)
+    assert fds() == before
+
+
+def test_close_fails_parked_recv_and_send_all_with_ebadf_and_is_idempotent():
+    got = {}
+
+    async def reader(stream):
+        try:
+            await stream.recv(10)
+        except OSError as exc:
+            got['recv'] = exc.errno
+
+    async def writer(stream):
+        try:
+            await stream.send_all(b'x' * (8 * 1024 * 1024))
+        except OSError as exc:
+            got['send'] = exc.errno
+
+    def client(port):
+        with socket.create_connection((HOST, port)) as c:
+            time.sleep(0.4)
+        return True
+
+    async def main():
+        ring = Uring(high_water=1024, low_water=512)
+        server = await Served(ring, lambda s: t.sleep(0)).start()
+        stream_box = []
+
+        async def handler(stream):
+            stream_box.append(stream)
+            await t.sleep(0.05)
+            stream.close()
+            stream.close()
+
+        server.handler = handler
+        reader_done = []
+
+        async def both(stream):
+            await t.spawn(reader(stream), writer(stream))
+
+        async def watch():
+            while not stream_box:
+                await t.sleep(0.01)
+            await both(stream_box[0])
+            reader_done.append(True)
+
+        await t.spawn(watch(), t.spawn_blocking(client, server.port))
+        await server.stop()
+        return server
+
+    server = run(main)
+    assert server.errors == []
+    assert got == {'recv': 9, 'send': 9}

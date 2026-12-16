@@ -3,11 +3,10 @@
 Run the runtime with ``current_thread=True`` and create `Uring` inside a coroutine. The runtime
 thread then owns one ring and blocks only in it. There are two ways to use a connection.
 
-Streams give one coroutine per connection, with the same calls as the epoll streams::
+Streams give one coroutine per connection, with the same calls as `tonio.colored.net.tcp`::
 
-    ring = Uring(max_connections=60_000)
-    acceptor = ring.listen(await listen_sockets(8080, host='127.0.0.1'))
-    stream = await acceptor.accept()
+    listener, = await listen(8080, host='127.0.0.1', max_connections=60_000)
+    stream = await listener.accept()
     data = await stream.recv(8192)        # b'' once the peer has closed its side
     await stream.send_all(b'reply')       # queued, goes out with the turn's one io_uring_enter
     stream.close()                        # sends what is queued first
@@ -33,6 +32,7 @@ runtime thread. Writes queue as ring entries and leave together at the end of th
 import errno
 import socket
 from contextlib import ExitStack
+from collections.abc import Awaitable
 
 import tonio.colored as t
 
@@ -46,7 +46,17 @@ from ..._tonio import (
 )
 
 
-__all__ = ['Transport', 'Uring', 'UringAcceptor', 'UringServer', 'UringStream', 'listen_sockets', 'ring_stats']
+__all__ = [
+    'Transport',
+    'Uring',
+    'UringAcceptor',
+    'UringListener',
+    'UringServer',
+    'UringStream',
+    'listen',
+    'listen_sockets',
+    'ring_stats',
+]
 
 
 async def listen_sockets(port: int, *, host: str) -> list[socket.socket]:
@@ -79,3 +89,57 @@ async def listen_sockets(port: int, *, host: str) -> list[socket.socket]:
             raise OSError(errno.EAFNOSUPPORT, 'no supported TCP address')
         cleanup.pop_all()
     return socks
+
+
+class UringListener:
+    """The listening side returned by `listen`. It owns the ring and the sockets, and closes them in order."""
+
+    __slots__ = ('_acceptor', '_closed', '_ring', '_sockets', 'port')
+
+    def __init__(self, ring: Uring, sockets: list[socket.socket]) -> None:
+        self._ring = ring
+        self._sockets = sockets
+        self._acceptor = ring.listen(sockets)
+        self._closed = False
+        self.port: int = sockets[0].getsockname()[1]
+
+    def accept(self) -> Awaitable[UringStream]:
+        return self._acceptor.accept()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._acceptor.close()
+        finally:
+            try:
+                self._ring.close()
+            finally:
+                for sock in self._sockets:
+                    sock.close()
+
+
+async def listen(
+    port: int, *, host: str, max_connections: int = 60_000, idle_timeout: float | None = None
+) -> list[UringListener]:
+    """Create this thread's ring and listen on it. One listener serves every address of the host.
+
+    Raises RuntimeError if the kernel has no usable io_uring, if the runtime is not the current-thread
+    runtime, or if this thread already has a ring. Close the listener last, after its streams.
+    """
+    try:
+        ring = Uring(max_connections=max_connections, idle_timeout=idle_timeout)
+    except OSError as exc:
+        raise RuntimeError(f'io_uring is not available here: {exc}') from exc
+    try:
+        sockets = await listen_sockets(port, host=host)
+        try:
+            return [UringListener(ring, sockets)]
+        except BaseException:
+            for sock in sockets:
+                sock.close()
+            raise
+    except BaseException:
+        ring.close()
+        raise
