@@ -152,6 +152,14 @@ impl Runtime {
                     io.set_readiness(ready);
                     //: wake and schedule work
                     let (reader, writer) = io.wake(ready);
+                    //: the current-thread runtime wakes the waiters right here: the polling thread is the only
+                    //  worker, so queueing the event as a handle would only delay the same work by one turn
+                    if self.threads_cb == 0 {
+                        for ev in reader.into_iter().chain(writer) {
+                            ev.get().set(py);
+                        }
+                        continue;
+                    }
                     if let Some(ev) = reader {
                         self.add_io_handle(Box::new(ev));
                     }
@@ -448,10 +456,10 @@ impl Runtime {
     #[inline]
     pub fn add_io_handle(&self, handle: BoxedHandle) {
         self.work_injector.push(handle);
-        if let Some(sched) = self.work_schedule.load().as_ref() {
-            sched.unpark();
-        } else {
+        if self.threads_cb == 0 {
             self.wake_current_thread();
+        } else if let Some(sched) = self.work_schedule.load().as_ref() {
+            sched.unpark();
         }
     }
 
@@ -461,8 +469,12 @@ impl Runtime {
         self.maybe_unpark_workers();
     }
 
+    //: the current-thread runtime has no workers, so skip the arc_swap load
     #[inline(always)]
     fn maybe_unpark_workers(&self) {
+        if self.threads_cb == 0 {
+            return;
+        }
         if let Some(sched) = self.work_schedule.load().as_ref() {
             sched.unpark_one();
         }
