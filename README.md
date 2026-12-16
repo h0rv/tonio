@@ -89,6 +89,10 @@ The io_uring transport never falls back to epoll. If io_uring is not available, 
 - Free-threaded Python is required. On one core, the runtime with one thread executed the same number of instructions for each request on free-threaded 3.15 as on a build with the GIL, in an experiment that patched the start-up check.
 - The APIs in this section are experimental and can change.
 
+### Known issues
+
+`serve_tcp`, `serve_unix` and `serve_listeners` start their accept loops directly on the runtime, outside the scope that you call them from. Cancelling that scope does not stop the loops or close the listeners, so you must stop them yourself, for example by cancelling the task that runs the server or by ending the run. When a run ends while an accept loop is still going, the loop now fails with `RuntimeError` on its next wait, and a use of a closed registration fails with `OSError` (`EBADF`). Earlier versions kept such a loop spinning and the runtime could not stop. A task that outlives its run, for example through a timer that is still pending, gets the same errors when it wakes in a later run. We have not changed the lifetime of these accept loops, because that would change the public behavior of the server helpers.
+
 ## Experimental Linux TCP batches
 
 `tonio.colored.net.native` adds optional Linux socket operations to the existing TonIO runtime. It does not replace the scheduler or change ordinary TonIO sockets. The extension uses Rust to own accepted TCP sockets, read and write bytes, and collect idle connections through one shot epoll. Protocol handling stays in the caller.
