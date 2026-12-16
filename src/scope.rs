@@ -244,9 +244,7 @@ impl PyAsyncGenScope {
         drop(state);
         let mut events = Vec::with_capacity(stack.len());
         for (waiter, event) in stack {
-            let revent = event.get();
-            if cancelled && !revent.is_set() {
-                revent.set(py);
+            if cancelled && !event.get().is_set() {
                 waiter.get().abort_pyasyncgen(py);
             }
             events.push(event);

@@ -1,4 +1,7 @@
 import contextlib
+import time
+
+import pytest
 
 import tonio.colored as tonio
 
@@ -92,6 +95,54 @@ def test_scope_cancel_takes_effect_on_exit(run):
 
     assert set(enter) == {1}
     assert not exit
+
+
+@pytest.mark.parametrize('attempt', range(25))
+def test_scope_exit_after_cancel_waits_for_the_children_to_finish(run, attempt):
+    finished = []
+
+    async def _child(started):
+        started.set()
+        try:
+            await tonio.Event().wait()
+        finally:
+            finished.append(1)
+
+    async def _run():
+        started = tonio.Event()
+        async with tonio.scope() as scope:
+            scope.spawn(_child(started))
+            await started.wait()
+            scope.cancel()
+        return len(finished)
+
+    assert run(_run()) == 1
+
+
+@pytest.mark.parametrize('attempt', range(5))
+def test_scope_exit_after_cancel_waits_for_a_child_that_is_still_running(run, attempt):
+    steps = []
+
+    async def _child(started):
+        started.set()
+        time.sleep(0.02)
+        steps.append('slept')
+        try:
+            await tonio.Event().wait()
+            steps.append('resumed')
+        except tonio.exceptions.CancelledError:
+            steps.append('cancelled')
+            raise
+
+    async def _run():
+        started = tonio.Event()
+        async with tonio.scope() as scope:
+            scope.spawn(_child(started))
+            await started.wait()
+            scope.cancel()
+        return list(steps)
+
+    assert run(_run()) == ['slept', 'cancelled']
 
 
 def test_scope_cancellations_are_terminal(run):
