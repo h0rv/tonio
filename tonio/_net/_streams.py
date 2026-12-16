@@ -111,6 +111,7 @@ class SocketStream(_Stream):
         return SocketStreamWatcher(self.socket._io_arm_w)
 
     def receive_some_nowait(self, max_bytes: int | None = None) -> bytes | type[_Stream.NotReady]:
+        self.socket._io_begin_r()
         try:
             return self.socket._sock.recv(max_bytes or 65536)
         except BlockingIOError:

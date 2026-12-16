@@ -54,6 +54,14 @@ impl Socket {
         self.io.arm_w(py, timeout)
     }
 
+    fn _io_begin_r(&self) {
+        self.io.begin_r();
+    }
+
+    fn _io_begin_w(&self) {
+        self.io.begin_w();
+    }
+
     fn _io_clear_r(&self) {
         self.io.clear_r();
     }

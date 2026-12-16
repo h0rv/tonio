@@ -331,6 +331,17 @@ impl ScheduledIO {
         drop(replaced);
     }
 
+    /// Remember the readiness generation before a syscall that was not preceded by an arm,
+    /// so that a clear after EAGAIN cannot erase an edge that arrived in between and cannot be
+    /// skipped because of an unrelated edge that arrived before the syscall.
+    pub(crate) fn begin_r(&self) {
+        self.tick_r.store(self.current_tick(), atomic::Ordering::Release);
+    }
+
+    pub(crate) fn begin_w(&self) {
+        self.tick_w.store(self.current_tick(), atomic::Ordering::Release);
+    }
+
     pub(crate) fn clear_r(&self) {
         self.clear(READ_ALL, self.tick_r.load(atomic::Ordering::Acquire));
     }
