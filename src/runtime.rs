@@ -6,6 +6,7 @@ use std::{
     cell::Cell,
     collections::BinaryHeap,
     io::Read,
+    mem::ManuallyDrop,
     sync::{Arc, Condvar, Mutex, atomic},
     thread,
     time::{Duration, Instant},
@@ -41,7 +42,9 @@ const CURRENT_THREAD_BUDGET: usize = 64;
 pub struct RuntimeState {
     buf: Box<[u8]>,
     io: Poll,
-    sig_sock: (socket2::Socket, socket2::Socket),
+    //: Python's socketpair objects own these descriptors. Closing them here as well would close
+    //  whatever descriptor reuses the numbers before Python closes them a second time.
+    sig_sock: (ManuallyDrop<socket2::Socket>, ManuallyDrop<socket2::Socket>),
 }
 
 #[pyclass(frozen, subclass, module = "tonio._tonio")]
@@ -390,7 +393,7 @@ impl Runtime {
         &self,
         py: Python,
         registry: &mio::Registry,
-    ) -> anyhow::Result<(socket2::Socket, socket2::Socket)> {
+    ) -> anyhow::Result<(ManuallyDrop<socket2::Socket>, ManuallyDrop<socket2::Socket>)> {
         let fdr: usize = self
             .ssock_r
             .load()
@@ -406,16 +409,16 @@ impl Runtime {
         let socks = unsafe {
             (
                 #[allow(clippy::cast_possible_wrap)]
-                socket2::Socket::from_raw_fd(fdr as i32),
+                ManuallyDrop::new(socket2::Socket::from_raw_fd(fdr as i32)),
                 #[allow(clippy::cast_possible_wrap)]
-                socket2::Socket::from_raw_fd(fdw as i32),
+                ManuallyDrop::new(socket2::Socket::from_raw_fd(fdw as i32)),
             )
         };
         #[cfg(windows)]
         let socks = unsafe {
             (
-                socket2::Socket::from_raw_socket(fdr as RawFd),
-                socket2::Socket::from_raw_socket(fdw as RawFd),
+                ManuallyDrop::new(socket2::Socket::from_raw_socket(fdr as RawFd)),
+                ManuallyDrop::new(socket2::Socket::from_raw_socket(fdw as RawFd)),
             )
         };
 
