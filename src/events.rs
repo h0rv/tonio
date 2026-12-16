@@ -7,6 +7,7 @@ use std::{
 use crate::{
     errors::abort,
     handles::{self, BoxedHandle, Handle},
+    io::schedule::ScheduledIO,
     runtime::Runtime,
     time::{Timer, secs_to_micros},
 };
@@ -115,10 +116,40 @@ impl Event {
     }
 }
 
+impl Handle for Waker {
+    #[inline]
+    fn run(self: Box<Self>, py: Python, _runtime: &Py<Runtime>, _state: &mut crate::work::WorkerState) {
+        self.wake(py);
+    }
+}
+
 impl Handle for Py<Event> {
     #[inline]
     fn run(self: Box<Self>, py: Python, _runtime: &Py<Runtime>, _state: &mut crate::work::WorkerState) {
         self.get().set(py);
+    }
+}
+
+/// The suspension a cancel has to wake. Parking replaces it every time and a cancel
+/// reads it rarely, so a mutex is cheaper than arc_swap, whose writers scan the
+/// debt slots of every thread that ever loaded from any swap.
+struct Current<T>(Mutex<Option<Arc<T>>>);
+
+impl<T> Default for Current<T> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl<T> Current<T> {
+    fn replace(&self, next: Option<Arc<T>>) {
+        // Drop the old value after unlocking: its destructor may run Python code.
+        let previous = std::mem::replace(&mut *self.0.lock().unwrap(), next);
+        drop(previous);
+    }
+
+    fn get(&self) -> Option<Arc<T>> {
+        self.0.lock().unwrap().clone()
     }
 }
 
@@ -136,8 +167,10 @@ pub(crate) struct Waiter {
     events: Vec<Py<Event>>,
     timeout: Option<usize>,
     wake_on: WaiterWakeMode,
-    checkpoint_gen: arc_swap::ArcSwapOption<PyGenSuspension>,
-    checkpoint_asyncgen: arc_swap::ArcSwapOption<PyAsyncGenSuspension>,
+    // A wait on one direction of a socket. The waker goes straight into its ScheduledIO, with no Event between.
+    io: Option<(Arc<ScheduledIO>, bool)>,
+    checkpoint_gen: Current<PyGenSuspension>,
+    checkpoint_asyncgen: Current<PyAsyncGenSuspension>,
 }
 
 impl Waiter {
@@ -148,8 +181,23 @@ impl Waiter {
             events: vec![event],
             timeout,
             wake_on: WaiterWakeMode::All,
-            checkpoint_gen: None.into(),
-            checkpoint_asyncgen: None.into(),
+            io: None,
+            checkpoint_gen: Current::default(),
+            checkpoint_asyncgen: Current::default(),
+        };
+        Py::new(py, slf).unwrap()
+    }
+
+    pub(crate) fn for_io(py: Python, io: Arc<ScheduledIO>, writing: bool) -> Py<Self> {
+        let slf = Self {
+            registered: false.into(),
+            aborted: Arc::new(false.into()),
+            events: Vec::new(),
+            timeout: None,
+            wake_on: WaiterWakeMode::All,
+            io: Some((io, writing)),
+            checkpoint_gen: Current::default(),
+            checkpoint_asyncgen: Current::default(),
         };
         Py::new(py, slf).unwrap()
     }
@@ -161,8 +209,9 @@ impl Waiter {
             events: vec![],
             timeout: None,
             wake_on: WaiterWakeMode::All,
-            checkpoint_gen: None.into(),
-            checkpoint_asyncgen: None.into(),
+            io: None,
+            checkpoint_gen: Current::default(),
+            checkpoint_asyncgen: Current::default(),
         }
     }
 
@@ -175,6 +224,18 @@ impl Waiter {
     }
 
     fn register(&self, py: Python, runtime: Py<Runtime>, suspension: Suspension) {
+        if let Some((io, writing)) = &self.io {
+            io.register_waker(
+                py,
+                *writing,
+                Waker {
+                    runtime,
+                    target: suspension,
+                    idx: 0,
+                },
+            );
+            return;
+        }
         for (idx, event) in self.events.iter().enumerate() {
             let waker = Waker {
                 runtime: runtime.clone_ref(py),
@@ -206,7 +267,7 @@ impl Waiter {
             .compare_exchange(false, true, atomic::Ordering::Relaxed, atomic::Ordering::Relaxed)
             .is_ok()
         {
-            if rself.events.is_empty() {
+            if rself.events.is_empty() && rself.io.is_none() {
                 let suspension = if let Some(parent_data) = parent {
                     if parent_data.0.checkpoint.is_none() {
                         // if parent_data.0.sentinel.is_some() {
@@ -217,7 +278,7 @@ impl Waiter {
                         let checkpoint = parent_data.0.checkpoint.clone();
                         rself
                             .checkpoint_gen
-                            .swap(checkpoint.as_ref().unwrap().get().checkpoint_gen.load_full());
+                            .replace(checkpoint.as_ref().unwrap().get().checkpoint_gen.get());
                         PyGenSuspension::from_gen(target, Some(parent_data), None, checkpoint)
                     }
                 } else {
@@ -241,7 +302,7 @@ impl Waiter {
             };
             if let Some(checkpoint) = &suspension.checkpoint {
                 let rcheckpoint = checkpoint.get();
-                rcheckpoint.checkpoint_gen.swap(Some(suspension.clone()));
+                rcheckpoint.checkpoint_gen.replace(Some(suspension.clone()));
                 if rcheckpoint.aborted.load(atomic::Ordering::Acquire) {
                     suspension.error(py, runtime.get(), abort());
                     return;
@@ -267,14 +328,14 @@ impl Waiter {
             .is_ok()
         {
             let sentinel = rself.build_sentinel(py);
-            if rself.events.is_empty() {
+            if rself.events.is_empty() && rself.io.is_none() {
                 let suspension = Arc::new(PyAsyncGenSuspension::from_gen(
                     target,
                     sentinel,
                     rself.aborted.clone(),
                     Some(Arc::new(pyself.clone_ref(py))),
                 ));
-                rself.checkpoint_asyncgen.swap(Some(suspension.clone()));
+                rself.checkpoint_asyncgen.replace(Some(suspension.clone()));
                 if rself.aborted.load(atomic::Ordering::Acquire) {
                     suspension.error(py, runtime.get(), abort());
                     return;
@@ -291,7 +352,7 @@ impl Waiter {
                         rcheckpoint.aborted.clone(),
                         Some(checkpoint.clone()),
                     ));
-                    rcheckpoint.checkpoint_asyncgen.swap(Some(suspension.clone()));
+                    rcheckpoint.checkpoint_asyncgen.replace(Some(suspension.clone()));
                     if rcheckpoint.aborted.load(atomic::Ordering::Acquire) {
                         suspension.error(py, runtime.get(), abort());
                         return;
@@ -311,7 +372,7 @@ impl Waiter {
             .aborted
             .compare_exchange(false, true, atomic::Ordering::Release, atomic::Ordering::Relaxed)
             .is_ok()
-            && let Some(checkpoint) = self.checkpoint_gen.load().as_ref()
+            && let Some(checkpoint) = self.checkpoint_gen.get()
         {
             checkpoint.error(py, crate::get_runtime(py).unwrap().get(), abort());
         }
@@ -322,18 +383,18 @@ impl Waiter {
             .aborted
             .compare_exchange(false, true, atomic::Ordering::Release, atomic::Ordering::Relaxed)
             .is_ok()
-            && let Some(checkpoint) = self.checkpoint_asyncgen.load().as_ref()
+            && let Some(checkpoint) = self.checkpoint_asyncgen.get()
         {
             checkpoint.error(py, crate::get_runtime(py).unwrap().get(), abort());
         }
     }
 
     pub(crate) fn clear_gensuspension(&self) {
-        self.checkpoint_gen.store(None);
+        self.checkpoint_gen.replace(None);
     }
 
     pub(crate) fn clear_asyngensuspension(&self) {
-        self.checkpoint_asyncgen.store(None);
+        self.checkpoint_asyncgen.replace(None);
     }
 
     #[inline(always)]
@@ -353,8 +414,9 @@ impl Waiter {
             events,
             timeout,
             wake_on: WaiterWakeMode::All,
-            checkpoint_gen: None.into(),
-            checkpoint_asyncgen: None.into(),
+            io: None,
+            checkpoint_gen: Current::default(),
+            checkpoint_asyncgen: Current::default(),
         }
     }
 
@@ -375,8 +437,9 @@ impl Waiter {
             events,
             timeout,
             wake_on: WaiterWakeMode::Any,
-            checkpoint_gen: None.into(),
-            checkpoint_asyncgen: None.into(),
+            io: None,
+            checkpoint_gen: Current::default(),
+            checkpoint_asyncgen: Current::default(),
         }
     }
 
@@ -649,7 +712,7 @@ impl PyGenSuspension {
                         .unwrap()
                         .get()
                         .checkpoint_gen
-                        .swap(Some(parent_data.0.clone()));
+                        .replace(Some(parent_data.0.clone()));
                 }
                 parent_data.0.checkpoint.clone()
             }

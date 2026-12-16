@@ -25,7 +25,7 @@ use crate::{
     handles::BoxedHandle,
     io::{
         RawFd, TOKEN_SIGNALS, TOKEN_WAKER,
-        schedule::{ScheduledIO, readiness_from_event},
+        schedule::{ScheduledIO, Wakeup, readiness_from_event},
     },
     // py::copy_context,
     time::Timer,
@@ -176,11 +176,19 @@ impl Runtime {
                     io.set_readiness(ready);
                     //: wake and schedule work
                     let (reader, writer) = io.wake(ready);
-                    if let Some(ev) = reader {
-                        self.add_io_handle(Box::new(ev));
+                    //: the current-thread runtime wakes the waiters right here: the polling thread is the only
+                    //  worker, so queueing the event as a handle would only delay the same work by one turn
+                    if self.threads_cb == 0 {
+                        for wakeup in reader.into_iter().chain(writer) {
+                            match wakeup {
+                                Wakeup::Event(ev) => _ = ev.get().set(py),
+                                Wakeup::Waker(waker) => waker.wake(py),
+                            }
+                        }
+                        continue;
                     }
-                    if let Some(ev) = writer {
-                        self.add_io_handle(Box::new(ev));
+                    for wakeup in reader.into_iter().chain(writer) {
+                        self.add_wakeup(wakeup);
                     }
                 }
             }
@@ -255,11 +263,8 @@ impl Runtime {
             }
             //: shutdown any leftofer work
             let (reader, writer) = io.shutdown();
-            if let Some(ev) = reader {
-                self.add_io_handle(Box::new(ev));
-            }
-            if let Some(ev) = writer {
-                self.add_io_handle(Box::new(ev));
+            for wakeup in reader.into_iter().chain(writer) {
+                self.add_wakeup(wakeup);
             }
             //: add to the release queue
             self.io_pending_release.lock().unwrap().push(io.clone());
@@ -469,13 +474,20 @@ impl Runtime {
         }
     }
 
+    fn add_wakeup(&self, wakeup: Wakeup) {
+        match wakeup {
+            Wakeup::Event(ev) => self.add_io_handle(Box::new(ev)),
+            Wakeup::Waker(waker) => self.add_io_handle(Box::new(waker)),
+        }
+    }
+
     #[inline]
     pub fn add_io_handle(&self, handle: BoxedHandle) {
         self.work_injector.push(handle);
-        if let Some(sched) = self.work_schedule.load().as_ref() {
-            sched.unpark();
-        } else {
+        if self.threads_cb == 0 {
             self.wake_current_thread();
+        } else if let Some(sched) = self.work_schedule.load().as_ref() {
+            sched.unpark();
         }
     }
 
@@ -485,8 +497,12 @@ impl Runtime {
         self.maybe_unpark_workers();
     }
 
+    //: the current-thread runtime has no workers, so skip the arc_swap load
     #[inline(always)]
     fn maybe_unpark_workers(&self) {
+        if self.threads_cb == 0 {
+            return;
+        }
         if let Some(sched) = self.work_schedule.load().as_ref() {
             sched.unpark_one();
         }

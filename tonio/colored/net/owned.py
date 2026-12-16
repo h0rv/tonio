@@ -313,12 +313,12 @@ class OwnedListener(_Endpoint):
         return OwnedStream._from_socket(sock)
 
 
-async def open_owned_listeners(port: int, *, host: str) -> list[OwnedListener]:
-    """Listen on each distinct TCP address, sharing one port even for port zero."""
+async def bind_listening_sockets(port: int, *, host: str) -> list[socket.socket]:
+    """Bind a nonblocking listening socket per distinct TCP address, sharing one port even for port zero."""
     if not 0 <= port <= 65535:
         raise OverflowError('port must be in 0..65535')
     addresses = await t.spawn_blocking(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM, 0, socket.AI_PASSIVE)
-    listeners: list[OwnedListener] = []
+    sockets: list[socket.socket] = []
     with ExitStack() as cleanup:
         for family, kind, proto, _, address in dict.fromkeys(addresses):
             try:
@@ -337,11 +337,21 @@ async def open_owned_listeners(port: int, *, host: str) -> list[OwnedListener]:
             # Accepted sockets inherit this on Linux. No call per connection.
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.listen(4096)
-            listener = OwnedListener._from_socket(sock)
-            listeners.append(listener)
+            sockets.append(sock)
             if port == 0:
-                port = listener.port
-        if not listeners:
+                port = sock.getsockname()[1]
+        if not sockets:
             raise OSError(errno.EAFNOSUPPORT, 'no supported TCP address')
+        cleanup.pop_all()
+    return sockets
+
+
+async def open_owned_listeners(port: int, *, host: str) -> list[OwnedListener]:
+    """Listen on each distinct TCP address, sharing one port even for port zero."""
+    sockets = await bind_listening_sockets(port, host=host)
+    with ExitStack() as cleanup:
+        for sock in sockets:
+            cleanup.callback(sock.close)
+        listeners = [OwnedListener._from_socket(sock) for sock in sockets]
         cleanup.pop_all()
     return listeners

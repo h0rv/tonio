@@ -1,9 +1,9 @@
-use std::sync::{Mutex, atomic};
+use std::sync::{Arc, Mutex, atomic};
 
 use pyo3::prelude::*;
 
 use crate::{
-    events::{Event, Waiter},
+    events::{Event, Waiter, Waker},
     io::RawFd,
 };
 
@@ -26,10 +26,17 @@ fn tick_of(word: usize) -> u8 {
     ((word & TICK_MASK) >> TICK_SHIFT) as u8
 }
 
+/// Whoever waits on one direction: an event that Python code awaits, or the
+/// suspension of a coroutine that parked on this socket directly.
+pub(crate) enum Wakeup {
+    Event(Py<Event>),
+    Waker(Waker),
+}
+
 #[derive(Default)]
 struct Waiters {
-    reader: Option<Py<Event>>,
-    writer: Option<Py<Event>>,
+    reader: Option<Wakeup>,
+    writer: Option<Wakeup>,
 }
 
 //: per-fd persistent I/O state. The fd is registered with the poller once for
@@ -86,7 +93,7 @@ impl ScheduledIO {
             } else {
                 &mut slots.writer
             };
-            *slot = Some(event.clone_ref(py));
+            *slot = Some(Wakeup::Event(event.clone_ref(py)));
         }
 
         //: on Windows the polling is one-shot, thus we need to re-register
@@ -138,7 +145,7 @@ impl ScheduledIO {
             });
     }
 
-    pub(crate) fn wake(&self, ready: usize) -> (Option<Py<Event>>, Option<Py<Event>>) {
+    pub(crate) fn wake(&self, ready: usize) -> (Option<Wakeup>, Option<Wakeup>) {
         let mut slots = self.waiters.lock().unwrap();
         let reader = if ready & READ_ALL != 0 {
             slots.reader.take()
@@ -153,7 +160,7 @@ impl ScheduledIO {
         (reader, writer)
     }
 
-    pub(crate) fn shutdown(&self) -> (Option<Py<Event>>, Option<Py<Event>>) {
+    pub(crate) fn shutdown(&self) -> (Option<Wakeup>, Option<Wakeup>) {
         self.readiness.fetch_or(SHUTDOWN, atomic::Ordering::AcqRel);
         self.wake(READ_ALL | WRITE_ALL)
     }
@@ -188,6 +195,39 @@ impl ScheduledIO {
                 Ok(None)
             }
         }
+    }
+
+    /// Wait for one direction without an Event. `None` means readiness is cached and the
+    /// caller should retry its syscall. The waker is installed when the runtime registers
+    /// the returned waiter, and `register_waker` closes the gap since this check.
+    pub(crate) fn arm_direct(self: &Arc<Self>, py: Python, writing: bool) -> Option<Py<Waiter>> {
+        let mask = if writing { WRITE_ALL } else { READ_ALL };
+        if self.readiness.load(atomic::Ordering::Acquire) & (mask | SHUTDOWN) != 0 {
+            let tick = if writing { &self.tick_w } else { &self.tick_r };
+            tick.store(self.current_tick(), atomic::Ordering::Release);
+            return None;
+        }
+        Some(Waiter::for_io(py, self.clone(), writing))
+    }
+
+    /// Park a suspension on one direction. An edge may have arrived since `arm_direct`:
+    /// the poller sets readiness before it looks at the slot, so either we see the bits
+    /// here or the poller sees our waker.
+    pub(crate) fn register_waker(&self, py: Python, writing: bool, waker: Waker) {
+        let mask = if writing { WRITE_ALL } else { READ_ALL };
+        let replaced = {
+            let mut slots = self.waiters.lock().unwrap();
+            if self.readiness.load(atomic::Ordering::Acquire) & (mask | SHUTDOWN) == 0 {
+                let slot = if writing { &mut slots.writer } else { &mut slots.reader };
+                slot.replace(Wakeup::Waker(waker))
+            } else {
+                drop(slots);
+                waker.wake(py);
+                return;
+            }
+        };
+        // A previous waiter that was cancelled may still sit here. Drop it unlocked.
+        drop(replaced);
     }
 
     pub(crate) fn clear_r(&self) {
