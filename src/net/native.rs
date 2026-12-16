@@ -27,13 +27,13 @@ fn closed() -> PyErr {
     io::Error::from_raw_os_error(libc::EBADF).into()
 }
 
-struct Registration {
+pub(super) struct Registration {
     runtime: Py<Runtime>,
-    io: Arc<ScheduledIO>,
+    pub(super) io: Arc<ScheduledIO>,
 }
 
 impl Registration {
-    fn check(&self) -> PyResult<()> {
+    pub(super) fn check(&self) -> PyResult<()> {
         if self.io.is_shutdown() {
             return Err(PyRuntimeError::new_err(
                 "socket registration belongs to a stopped runtime",
@@ -42,7 +42,7 @@ impl Registration {
         Ok(())
     }
 
-    fn new(py: Python<'_>, fd: RawFd, interest: Interest) -> PyResult<Self> {
+    pub(super) fn new(py: Python<'_>, fd: RawFd, interest: Interest) -> PyResult<Self> {
         let runtime = crate::get_runtime(py)?.clone_ref(py);
         let io = runtime.get().io_register(fd, interest)?;
         Ok(Self { runtime, io })
