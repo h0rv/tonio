@@ -99,11 +99,7 @@ impl Socket {
             slot => slot.insert(Registration::new(py, fd, Interest::READABLE | Interest::WRITABLE)?),
         };
         registration.check()?;
-        if writing {
-            registration.io.arm_w(py, None)
-        } else {
-            registration.io.arm_r(py, None)
-        }
+        Ok(registration.io.arm_direct(py, writing))
     }
 
     /// Forget the readiness that woke us, so the next arm waits for a new edge.

@@ -7,6 +7,7 @@ use std::{
 use crate::{
     errors::abort,
     handles::{self, BoxedHandle, Handle},
+    io::schedule::ScheduledIO,
     runtime::Runtime,
     time::{Timer, secs_to_micros},
 };
@@ -115,6 +116,13 @@ impl Event {
     }
 }
 
+impl Handle for Waker {
+    #[inline]
+    fn run(self: Box<Self>, py: Python, _runtime: &Py<Runtime>, _state: &mut crate::work::WorkerState) {
+        self.wake(py);
+    }
+}
+
 impl Handle for Py<Event> {
     #[inline]
     fn run(self: Box<Self>, py: Python, _runtime: &Py<Runtime>, _state: &mut crate::work::WorkerState) {
@@ -159,6 +167,8 @@ pub(crate) struct Waiter {
     events: Vec<Py<Event>>,
     timeout: Option<usize>,
     wake_on: WaiterWakeMode,
+    // A wait on one direction of a socket. The waker goes straight into its ScheduledIO, with no Event between.
+    io: Option<(Arc<ScheduledIO>, bool)>,
     checkpoint_gen: Current<PyGenSuspension>,
     checkpoint_asyncgen: Current<PyAsyncGenSuspension>,
 }
@@ -171,6 +181,21 @@ impl Waiter {
             events: vec![event],
             timeout,
             wake_on: WaiterWakeMode::All,
+            io: None,
+            checkpoint_gen: Current::default(),
+            checkpoint_asyncgen: Current::default(),
+        };
+        Py::new(py, slf).unwrap()
+    }
+
+    pub(crate) fn for_io(py: Python, io: Arc<ScheduledIO>, writing: bool) -> Py<Self> {
+        let slf = Self {
+            registered: false.into(),
+            aborted: Arc::new(false.into()),
+            events: Vec::new(),
+            timeout: None,
+            wake_on: WaiterWakeMode::All,
+            io: Some((io, writing)),
             checkpoint_gen: Current::default(),
             checkpoint_asyncgen: Current::default(),
         };
@@ -184,6 +209,7 @@ impl Waiter {
             events: vec![],
             timeout: None,
             wake_on: WaiterWakeMode::All,
+            io: None,
             checkpoint_gen: Current::default(),
             checkpoint_asyncgen: Current::default(),
         }
@@ -198,6 +224,18 @@ impl Waiter {
     }
 
     fn register(&self, py: Python, runtime: Py<Runtime>, suspension: Suspension) {
+        if let Some((io, writing)) = &self.io {
+            io.register_waker(
+                py,
+                *writing,
+                Waker {
+                    runtime,
+                    target: suspension,
+                    idx: 0,
+                },
+            );
+            return;
+        }
         for (idx, event) in self.events.iter().enumerate() {
             let waker = Waker {
                 runtime: runtime.clone_ref(py),
@@ -229,7 +267,7 @@ impl Waiter {
             .compare_exchange(false, true, atomic::Ordering::Relaxed, atomic::Ordering::Relaxed)
             .is_ok()
         {
-            if rself.events.is_empty() {
+            if rself.events.is_empty() && rself.io.is_none() {
                 let suspension = if let Some(parent_data) = parent {
                     if parent_data.0.checkpoint.is_none() {
                         // if parent_data.0.sentinel.is_some() {
@@ -290,7 +328,7 @@ impl Waiter {
             .is_ok()
         {
             let sentinel = rself.build_sentinel(py);
-            if rself.events.is_empty() {
+            if rself.events.is_empty() && rself.io.is_none() {
                 let suspension = Arc::new(PyAsyncGenSuspension::from_gen(
                     target,
                     sentinel,
@@ -376,6 +414,7 @@ impl Waiter {
             events,
             timeout,
             wake_on: WaiterWakeMode::All,
+            io: None,
             checkpoint_gen: Current::default(),
             checkpoint_asyncgen: Current::default(),
         }
@@ -398,6 +437,7 @@ impl Waiter {
             events,
             timeout,
             wake_on: WaiterWakeMode::Any,
+            io: None,
             checkpoint_gen: Current::default(),
             checkpoint_asyncgen: Current::default(),
         }

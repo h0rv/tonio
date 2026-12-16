@@ -427,3 +427,44 @@ def test_close_releases_port_for_a_replacement(run: Run) -> None:
                 assert await _read_to_eof(client) == b'ok'
 
     run(main())
+
+
+def test_concurrent_echo_clients_on_the_worker_pool(run: Run) -> None:
+    clients, rounds = 40, 40
+
+    async def echo(conn: TcpStream) -> None:
+        with conn:
+            while data := await conn.recv(4096):
+                await conn.send_all(data[:1], data[1:])
+
+    async def client(port: int, index: int, done: list[int]) -> None:
+        with closing(await net.open_tcp_stream(_HOST, port)) as stream:
+            for number in range(rounds):
+                message = b'%d:%d|' % (index, number) * (1 + number % 9)
+                await stream.send_all(message[:3])
+                await tonio.yield_now()
+                await stream.send_all(message[3:])
+                got = b''
+                while len(got) < len(message):
+                    got += await stream.receive_some(4096)
+                assert got == message
+        done.append(index)
+
+    async def main() -> None:
+        done: list[int] = []
+        async with _listen() as listener:
+            async with tonio.scope(immediate=True) as server:
+
+                async def accept_loop() -> None:
+                    async with tonio.scope(immediate=True) as children:
+                        while True:
+                            children.spawn(echo(await listener.accept()))
+
+                server.spawn(accept_loop())
+                async with tonio.scope() as group:
+                    for index in range(clients):
+                        group.spawn(client(listener.port, index, done))
+                assert sorted(done) == list(range(clients))
+                server.cancel()
+
+    run(main())
