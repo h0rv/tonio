@@ -71,7 +71,7 @@ class _Endpoint:
             if self._sock is not None:
                 self._release().close()
 
-    async def _wait(self, *, writing: bool = False, after_eagain: bool = False) -> None:
+    async def _wait(self, *, writing: bool = False, after_eagain: bool = False) -> bool:
         with self._lock:
             if self._io is None:
                 self._io = t.io.register(self._socket().fileno())
@@ -82,12 +82,14 @@ class _Endpoint:
         # A cancelled waiter can be replaced by the next arm in its direction.
         if waiter is not None:
             await waiter
+        wiped = False
         with self._lock:
             self._socket()
             if writing:
                 io.consume_w()
             elif waiter is None and after_eagain:
                 io.consume_r()
+                wiped = True
             else:
                 # Keep a close or error edge: a short read does not report it, and the
                 # next recv skips its syscall after a short read.
@@ -95,6 +97,7 @@ class _Endpoint:
         if waiter is None:
             # Cached readiness can be stale. Never spin on immediate arms.
             await t.yield_now()
+        return wiped
 
 
 class OwnedStream(_Endpoint):
@@ -192,11 +195,11 @@ class OwnedStream(_Endpoint):
                 self._reading = True
             try:
                 while True:
-                    await self._wait(after_eagain=tried)
+                    wiped = await self._wait(after_eagain=tried)
                     with self._lock:
                         try:
                             data = self._socket().recv(size)
-                            self._drained = 0 < len(data) < size
+                            self._drained = not wiped and 0 < len(data) < size
                             return data
                         except BlockingIOError:
                             tried = True

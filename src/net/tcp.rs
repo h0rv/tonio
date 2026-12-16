@@ -205,6 +205,7 @@ impl TcpStream {
         }
         let limit = buf.len();
         let mut skip = first && state.drained;
+        let mut wiped = false;
         loop {
             if !skip {
                 // SAFETY: the descriptor stays open while the lock is held, and
@@ -214,7 +215,7 @@ impl TcpStream {
                 });
                 match received {
                     Ok(Some(n)) => {
-                        state.drained = 0 < n && n < limit;
+                        state.drained = !wiped && 0 < n && n < limit;
                         if *parked {
                             state.read.busy = false;
                             *parked = false;
@@ -241,7 +242,12 @@ impl TcpStream {
                     *parked = true;
                     return Ok(Step::Wait(waiter));
                 }
-                Ok(None) if tried => state.socket.consume(false),
+                //: the full consume can erase a close edge that arrived together with the data. A short
+                //  read after it proves nothing about the end of the stream, so it must not set `drained`.
+                Ok(None) if tried => {
+                    state.socket.consume(false);
+                    wiped = true;
+                }
                 Ok(None) => state.socket.consume_readable(),
                 Err(err) => {
                     if *parked {
