@@ -1,6 +1,6 @@
 import sys
 from socket import SocketType as _SocketType
-from collections.abc import Awaitable, Callable, Coroutine, Generator
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
 from typing import Any, Literal, Self, TypeVar
 
 _T = TypeVar('_T')
@@ -257,6 +257,49 @@ class TLSStream:
     def _set_broken(self): ...
     def _set_closed(self): ...
     def _check_ready(self): ...
+
+class HeadError(ValueError):
+    """The request head is malformed or breaks a limit."""
+
+class HeadTooLarge(HeadError):
+    """The head is longer than `max_head`."""
+
+class BodyTooLarge(HeadError):
+    """Content-Length is above `max_content_length`."""
+
+class Head:
+    @property
+    def method(self) -> bytes: ...
+    @property
+    def target(self) -> bytes: ...
+    @property
+    def path(self) -> bytes: ...
+    @property
+    def query(self) -> bytes | None: ...
+    @property
+    def minor_version(self) -> int: ...
+    @property
+    def keep_alive(self) -> bool: ...
+    @property
+    def content_length(self) -> int | None: ...
+    @property
+    def size(self) -> int: ...
+    @property
+    def headers(self) -> tuple[bytes | None, ...]: ...
+    @property
+    def all_headers(self) -> tuple[tuple[bytes, bytes], ...] | None: ...
+
+class HeadParser:
+    def __init__(
+        self,
+        wanted: Sequence[str] = (),
+        *,
+        max_head: int = 16384,
+        max_headers: int = 100,
+        max_content_length: int | None = None,
+        all_headers: bool = False,
+    ) -> None: ...
+    def parse(self, buf: bytes, start: int = 0) -> Head | None: ...
 
 def get_runtime() -> Runtime: ...
 def set_runtime(runtime: Runtime): ...

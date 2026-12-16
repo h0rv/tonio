@@ -16,6 +16,7 @@ mod events;
 #[cfg(unix)]
 mod fd;
 mod handles;
+mod http;
 mod io;
 mod net;
 #[cfg(unix)]
@@ -98,6 +99,7 @@ fn _tonio(module: &Bound<PyModule>) -> PyResult<()> {
     events::init_pymodule(module)?;
     #[cfg(unix)]
     fd::init_pymodule(module)?;
+    http::init_pymodule(module)?;
     io::init_pymodule(module)?;
     net::init_pymodule(module)?;
     #[cfg(unix)]
