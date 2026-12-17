@@ -229,6 +229,14 @@ struct RingState {
     accepts: u32,
 }
 
+impl RingState {
+    /// Accepts this ring can still take. With `margin`, an eighth of the table (1,024 at most) stays free.
+    fn room(&self, margin: bool) -> u32 {
+        let keep = if margin { (self.table / 8).min(1024) } else { 0 };
+        self.table.saturating_sub(self.used + self.accepts + keep)
+    }
+}
+
 impl Drop for RingState {
     fn drop(&mut self) {
         if self.efd >= 0 {
@@ -661,32 +669,27 @@ impl Inner {
                 }
                 //: an accept that finds the table full has already taken the connection off the
                 //  listen queue, and the kernel can only reset it. So an accept is armed on a
-                //  ring only while the ring has more free slots than accepts in flight, which
-                //  makes that impossible. The lowest ring with room takes the accepts, and the
-                //  next ring only gets them once the lower ones are spoken for.
-                for k in 0..self.rings.len() {
-                    while self.listeners[i].inflight < target {
-                        let ring = &self.rings[k];
-                        if ring.accepts >= ring.table.saturating_sub(ring.used) {
-                            break;
+                //  ring only while the ring has more free slots than accepts in flight. The
+                //  first pass also keeps a margin free on each ring, so accepting moves to the
+                //  next ring before a table is nearly full. The second pass uses the margins
+                //  once every ring has reached its own.
+                for margin in [true, false] {
+                    for k in 0..self.rings.len() {
+                        while self.listeners[i].inflight < target && self.rings[k].room(margin) > 0 {
+                            self.listeners[i].inflight += 1;
+                            self.listeners[i].per_ring[k] += 1;
+                            self.rings[k].accepts += 1;
+                            self.push_group(
+                                k,
+                                &[Sqe {
+                                    opcode: OP_ACCEPT,
+                                    fd,
+                                    file_index: -1,
+                                    user_data: tag(T_ACCEPT, 0, i as u32),
+                                    ..Default::default()
+                                }],
+                            );
                         }
-                        self.listeners[i].inflight += 1;
-                        self.listeners[i].per_ring[k] += 1;
-                        self.rings[k].accepts += 1;
-                        self.push_group(
-                            k,
-                            &[Sqe {
-                                opcode: OP_ACCEPT,
-                                fd,
-                                file_index: -1,
-                                user_data: tag(T_ACCEPT, 0, i as u32),
-                                ..Default::default()
-                            }],
-                        );
-                    }
-                    let ring = &self.rings[k];
-                    if ring.accepts < ring.table.saturating_sub(ring.used) {
-                        break;
                     }
                 }
             } else if self.listeners[i].inflight > 0 && !self.listeners[i].cancel_sent {

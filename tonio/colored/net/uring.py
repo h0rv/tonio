@@ -59,14 +59,20 @@ __all__ = [
 ]
 
 
-async def listen_sockets(port: int, *, host: str) -> list[socket.socket]:
-    """Listening nonblocking TCP sockets, one per distinct address, sharing one port even for port zero."""
+async def listen_sockets(port: int, *, host: str, listeners: int = 1) -> list[socket.socket]:
+    """Listening nonblocking TCP sockets, sharing one port even for port zero.
+
+    Each distinct address gets ``listeners`` sockets. More than one share the address through ``SO_REUSEPORT``,
+    and the kernel spreads new connections over their listen queues.
+    """
     if not 0 <= port <= 65535:
         raise OverflowError('port must be in 0..65535')
+    if listeners < 1:
+        raise ValueError('listeners must be positive')
     addresses = await t.spawn_blocking(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM, 0, socket.AI_PASSIVE)
     socks: list[socket.socket] = []
     with ExitStack() as cleanup:
-        for family, kind, proto, _, address in dict.fromkeys(addresses):
+        for family, kind, proto, _, address in [a for a in dict.fromkeys(addresses) for _ in range(listeners)]:
             try:
                 sock = socket.socket(family, kind, proto)
             except OSError as exc:
@@ -76,6 +82,8 @@ async def listen_sockets(port: int, *, host: str) -> list[socket.socket]:
             cleanup.callback(sock.close)
             sock.setblocking(False)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if listeners > 1:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
             if family == socket.AF_INET6:
                 sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             sock.bind((address[0], port, *address[2:]))
@@ -128,8 +136,13 @@ async def listen(
     idle_timeout: float | None = None,
     direct: bool = False,
     table_size: int | None = None,
+    listeners: int = 1,
 ) -> list[UringListener]:
     """Create this thread's ring and listen on it. One listener serves every address of the host.
+
+    ``listeners`` sockets share each address through ``SO_REUSEPORT``. A listen queue holds at most
+    ``net.core.somaxconn`` connections, and 64 accepts stay in flight per socket, so more sockets hold more
+    waiting connections and accept faster during a burst.
 
     With ``direct=True`` accepted sockets are io_uring direct descriptors: they live in fixed-file tables
     of the rings, not in the process descriptor table, so ``max_connections`` may exceed ``RLIMIT_NOFILE``.
@@ -148,7 +161,7 @@ async def listen(
     except OSError as exc:
         raise RuntimeError(f'io_uring is not available here: {exc}') from exc
     try:
-        sockets = await listen_sockets(port, host=host)
+        sockets = await listen_sockets(port, host=host, listeners=listeners)
         try:
             return [UringListener(ring, sockets)]
         except BaseException:

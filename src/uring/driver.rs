@@ -152,7 +152,9 @@ fn enter_others() -> bool {
             r.refill_from_backlog(k);
             let ring = &mut r.rings[k];
             ring.raw.publish();
-            if ring.raw.pending() > 0 || ring.wake || ring.raw.cq_ready() {
+            //: a ring that holds connections is entered on every pass, so its completions never
+            //  depend on the eventfd alone. The eventfd still ends a blocking wait on ring 0.
+            if ring.raw.pending() > 0 || ring.wake || ring.raw.cq_ready() || ring.used > 0 || ring.accepts > 0 {
                 ring.wake = false;
                 v.push((ring.raw.fd, ring.raw.pending()));
             }
@@ -490,9 +492,20 @@ fn accept_done(py: Python<'_>, cqe: Cqe, li: u32, ring: usize) {
         } else {
             match -res {
                 libc::ECANCELED | libc::ECONNABORTED | libc::EINTR | libc::EAGAIN => {}
-                _ => {
+                err => {
                     //: out of descriptors or memory, or something unexpected: try again later
                     r.stats.accept_errors += 1;
+                    if r.stats.accept_errors.is_power_of_two() {
+                        eprintln!(
+                            "tonio: accept failed on ring {ring}: {} (failure {})",
+                            io::Error::from_raw_os_error(err),
+                            r.stats.accept_errors
+                        );
+                    }
+                    //: the kernel found no free slot, so our count of this ring was too low
+                    if r.cfg.direct && err == libc::ENFILE {
+                        r.rings[ring].used = r.rings[ring].table;
+                    }
                     r.accept_probing = true;
                     r.accept_retry_at = Some(Instant::now() + RETRY_ACCEPT_AFTER);
                 }
