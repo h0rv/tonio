@@ -29,6 +29,7 @@
 #![allow(clippy::too_many_arguments)]
 
 mod raw;
+mod send_queue;
 
 use std::{
     cell::{Cell, RefCell},
@@ -190,7 +191,7 @@ struct Conn {
     paused_writes: bool,
     off: usize,
     qbytes: usize,
-    q: VecDeque<Py<PyBytes>>,
+    q: send_queue::SendQueue<Py<PyBytes>>,
     proto: Option<Py<PyAny>>,
     data_fn: Option<Py<PyAny>>,
     transport: Option<Py<Transport>>,
@@ -645,7 +646,7 @@ impl Inner {
         if let Some(t) = c.transport.take() {
             self.graveyard.push(t.into_any());
         }
-        for b in c.q.drain(..) {
+        while let Some(b) = c.q.pop_front() {
             self.graveyard.push(b.into_any());
         }
         for o in [c.ready.take().map(Py::into_any), c.revent.take().map(Py::into_any), c.wevent.take().map(Py::into_any)]
