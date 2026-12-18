@@ -156,7 +156,7 @@ impl Uring {
         entries = 4096, cq_entries = 65536, buffers = 4096, buffer_size = 1024, multishot = false,
         defer_taskrun = true, max_connections = 60_000, accept_depth = 64, headroom = 2048, resume_gap = None,
         high_water = 262_144, low_water = 65_536, cqe_budget = 4096, wait_min = 1, wait_max = None, idle_timeout = None,
-        direct = false, table_size = None
+        direct = false, table_size = None, lazy_rings = false
     ))]
     fn new(
         py: Python<'_>,
@@ -178,12 +178,16 @@ impl Uring {
         idle_timeout: Option<f64>,
         direct: bool,
         table_size: Option<u32>,
+        lazy_rings: bool,
     ) -> PyResult<Self> {
         if active() {
             return Err(PyRuntimeError::new_err("this thread already has an io_uring transport"));
         }
         if max_connections == 0 || !entries.is_power_of_two() || low_water > high_water || wait_min == 0 {
             return Err(PyValueError::new_err("invalid io_uring transport settings"));
+        }
+        if lazy_rings && !defer_taskrun {
+            return Err(PyValueError::new_err("lazy_rings needs defer_taskrun"));
         }
         let idle_timeout = match idle_timeout {
             None => None,
@@ -229,6 +233,7 @@ impl Uring {
                 entries,
                 cq_entries,
                 defer_taskrun,
+                taskrun_flag: lazy_rings,
             },
             buffers,
             buffer_size,
@@ -254,6 +259,7 @@ impl Uring {
             direct,
             slots,
             max_rings: nrings,
+            lazy_rings,
             ring,
         };
         let mut inner = Box::new(Inner {
@@ -400,6 +406,8 @@ fn collect_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("enters", s.enters)?;
         d.set_item("blocking_enters", s.blocking_enters)?;
+        d.set_item("other_enters", s.other_enters)?;
+        d.set_item("skipped_enters", s.skipped_enters)?;
         d.set_item("sqes", s.sqes)?;
         d.set_item("cqes", s.cqes)?;
         d.set_item("cq_accept", s.cq_accept)?;

@@ -44,8 +44,9 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
         to_submit: u32,
         min_complete: u32,
         ns: Option<u64>,
+        skip: bool,
     }
-    let prep = inner(|r| {
+    let lazy = inner(|r| {
         if let Some(t) = r.accept_retry_at
             && Instant::now() >= t
         {
@@ -60,15 +61,28 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
                 r.arm_wake(k);
             }
         }
+        r.cfg.lazy_rings
+    });
+    //: lazy rings submit and collect here, before the wait. What they collect is dispatched
+    //  after the wait, together with ring 0's completions, so one pass takes one batch.
+    if lazy {
+        enter_others();
+    }
+    let prep = inner(|r| {
         let mut overflowed = false;
         let mut others = false;
+        let mut held = false;
         for k in 0..r.rings.len() {
             r.refill_from_backlog(k);
             let ring = &r.rings[k];
             ring.raw.publish();
             overflowed |= ring.raw.cq_overflowed();
             others |= !ring.backlog.is_empty();
-            others |= k > 0 && (ring.raw.pending() > 0 || ring.wake || ring.raw.cq_ready());
+            if k > 0 {
+                //: A partial submit or a refill after enter_others needs another pass.
+                others |= ring.raw.pending() > 0 || (!lazy && ring.wake);
+                held |= ring.raw.cq_ready();
+            }
         }
         if overflowed {
             r.stats.overflow_turns += 1;
@@ -94,18 +108,35 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
             (None, Some(b)) if r.cfg.wait_min > 1 => Some(b),
             (a, _) => a,
         };
+        //: A timer deadline is not a batching limit. Without an explicit cap, dispatch
+        //  ready completions now, even when the next timer is a long way off.
+        let batch = lazy && r.cfg.wait_min > 1 && r.cfg.wait_max.is_some();
+        let busy = busy || (held && !batch);
         r.stats.enters += 1;
+        let first = &r.rings[0].raw;
+        let to_submit = first.pending();
+        //: with nothing to submit and no deferred work flagged, an enter that does not wait
+        //  could only find what is already in the completion queue
+        let skip = lazy && busy && to_submit == 0 && !first.taskrun_pending() && !first.cq_overflowed();
+        if skip {
+            r.stats.skipped_enters += 1;
+        }
         Prep {
-            fd: r.rings[0].raw.fd,
-            to_submit: r.rings[0].raw.pending(),
+            fd: first.fd,
+            to_submit,
             min_complete: if busy { 0 } else { r.cfg.wait_min },
             ns: if busy { None } else { limit.map(|d| d.as_nanos().max(1) as u64) },
+            skip,
         }
     });
     //: the other rings submit first and without waiting. Their completions reach this thread
     //  through the eventfd poll on ring 0, so the wait below cannot sleep through them.
-    enter_others();
-    let result = if prep.min_complete > 0 {
+    if !lazy {
+        enter_others();
+    }
+    let result = if prep.skip {
+        Ok(())
+    } else if prep.min_complete > 0 {
         inner(|r| r.stats.blocking_enters += 1);
         py.detach(|| enter_raw(prep.fd, prep.to_submit, prep.min_complete, prep.ns))
     } else {
@@ -126,8 +157,14 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
     });
     let budget = inner(|r| r.cfg.cqe_budget);
     drain(py, 0, budget);
-    //: ring 0's completions may have raised a wakeup flag for another ring
-    if enter_others() {
+    if lazy {
+        for k in 1..inner(|r| r.rings.len()) {
+            if inner(|r| r.rings[k].raw.cq_ready()) {
+                drain(py, k, budget);
+            }
+        }
+    } else if enter_others() {
+        //: ring 0's completions may have raised a wakeup flag for another ring
         for k in 1..inner(|r| r.rings.len()) {
             drain(py, k, budget);
         }
@@ -148,22 +185,34 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
     Ok(inner(|r| std::mem::take(&mut r.mio_pending)))
 }
 
-/// Enter every ring after the first that has entries to submit, a wakeup flag or completions
-/// waiting, without blocking. Returns whether any ring needs its completions drained.
+/// Enter every ring after the first that has work, without blocking. Returns whether any
+/// ring was entered. A lazy ring has work when it holds entries to submit, completions or
+/// an overflow, or when the kernel has flagged deferred work for it. Otherwise a ring is
+/// entered on every pass while it holds connections or accepts.
 fn enter_others() -> bool {
     let todo: Vec<(RawFd, u32)> = inner(|r| {
+        let lazy = r.cfg.lazy_rings;
         let mut v = Vec::new();
         for k in 1..r.rings.len() {
             r.refill_from_backlog(k);
             let ring = &mut r.rings[k];
             ring.raw.publish();
-            //: a ring that holds connections is entered on every pass, so its completions never
-            //  depend on the eventfd alone. The eventfd still ends a blocking wait on ring 0.
-            if ring.raw.pending() > 0 || ring.wake || ring.raw.cq_ready() || ring.used > 0 || ring.accepts > 0 {
-                ring.wake = false;
+            let work = ring.raw.pending() > 0
+                || ring.raw.cq_ready()
+                || ring.raw.cq_overflowed()
+                || if lazy {
+                    ring.raw.taskrun_pending()
+                } else {
+                    //: a ring that holds connections is entered on every pass, so its completions never
+                    //  depend on the eventfd alone. The eventfd still ends a blocking wait on ring 0.
+                    ring.wake || ring.used > 0 || ring.accepts > 0
+                };
+            ring.wake = false;
+            if work {
                 v.push((ring.raw.fd, ring.raw.pending()));
             }
         }
+        r.stats.other_enters += v.len() as u64;
         v
     });
     let any = !todo.is_empty();

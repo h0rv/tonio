@@ -94,6 +94,9 @@ struct Config {
     slots: u32,
     //: rings are added while connections need them, up to this many
     max_rings: u32,
+    //: rings after the first are entered once per pass, only when they have entries to submit or
+    //  deferred work (the kernel flags it), and never make the pass skip its wait
+    lazy_rings: bool,
     ring: RingOptions,
 }
 
@@ -111,6 +114,8 @@ struct RingOptions {
 struct Stats {
     enters: u64,
     blocking_enters: u64,
+    other_enters: u64,
+    skipped_enters: u64,
     sqes: u64,
     cqes: u64,
     cq_accept: u64,

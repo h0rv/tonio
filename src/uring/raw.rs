@@ -30,6 +30,7 @@ pub(super) const CQE_F_MORE: u32 = 1 << 1;
 const SETUP_CQSIZE: u32 = 1 << 3;
 const SETUP_SUBMIT_ALL: u32 = 1 << 7;
 const SETUP_COOP_TASKRUN: u32 = 1 << 8;
+const SETUP_TASKRUN_FLAG: u32 = 1 << 9;
 const SETUP_SINGLE_ISSUER: u32 = 1 << 12;
 const SETUP_DEFER_TASKRUN: u32 = 1 << 13;
 
@@ -40,6 +41,7 @@ const FEAT_EXT_ARG: u32 = 1 << 8;
 const ENTER_GETEVENTS: u32 = 1;
 const ENTER_EXT_ARG: u32 = 1 << 3;
 const SQ_CQ_OVERFLOW: u32 = 1 << 1;
+const SQ_TASKRUN: u32 = 1 << 2;
 const REGISTER_PBUF_RING: libc::c_uint = 22;
 const REGISTER_EVENTFD: libc::c_uint = 4;
 const REGISTER_FILES2: libc::c_uint = 13;
@@ -226,6 +228,7 @@ pub(super) struct Options {
     pub entries: u32,
     pub cq_entries: u32,
     pub defer_taskrun: bool,
+    pub taskrun_flag: bool,
 }
 
 impl Raw {
@@ -240,6 +243,9 @@ impl Raw {
         } else {
             SETUP_COOP_TASKRUN
         };
+        if opts.taskrun_flag {
+            p.flags |= SETUP_TASKRUN_FLAG;
+        }
         // SAFETY: p matches struct io_uring_params.
         let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, opts.entries, &raw mut p) };
         if fd < 0 {
@@ -368,6 +374,13 @@ impl Raw {
     pub(super) fn cq_overflowed(&self) -> bool {
         // SAFETY: sq_flags points into the live mapping.
         unsafe { (*self.sq_flags).load(Ordering::Relaxed) & SQ_CQ_OVERFLOW != 0 }
+    }
+
+    /// Deferred completion work is queued. Set by the kernel only on a ring made with `taskrun_flag`,
+    /// and cleared when an enter with GETEVENTS runs the work.
+    pub(super) fn taskrun_pending(&self) -> bool {
+        // SAFETY: sq_flags points into the live mapping.
+        unsafe { (*self.sq_flags).load(Ordering::Relaxed) & SQ_TASKRUN != 0 }
     }
 
     pub(super) fn overflow_count(&self) -> u32 {

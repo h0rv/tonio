@@ -356,9 +356,11 @@ class Uring:
         low_water: int = 65536,
         cqe_budget: int = 4096,
         wait_min: int = 1,
+        wait_max: float | None = None,
         idle_timeout: float | None = None,
         direct: bool = False,
         table_size: int | None = None,
+        lazy_rings: bool = False,
     ): ...
     def serve(self, sockets: Any, factory: Callable[[Transport], Any]) -> UringServer: ...
     def listen(self, sockets: Any) -> UringAcceptor: ...

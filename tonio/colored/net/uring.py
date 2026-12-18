@@ -139,6 +139,7 @@ async def listen(
     listeners: int = 1,
     wait_min: int = 1,
     wait_max: float | None = None,
+    lazy_rings: bool = False,
 ) -> list[UringListener]:
     """Create this thread's ring and listen on it. One listener serves every address of the host.
 
@@ -148,6 +149,10 @@ async def listen(
 
     With ``wait_min`` above one, an idle loop sleeps until that many completions are ready or ``wait_max``
     seconds pass, so a busy server handles more requests per pass and enters the kernel less often.
+
+    With ``lazy_rings=True``, the loop enters each extra ring at most once per pass and skips idle rings.
+    With ``wait_min`` above one and ``wait_max`` set, the loop can hold completions from extra rings
+    until the first ring finishes its wait. This saves system calls but can delay replies.
 
     With ``direct=True`` accepted sockets are io_uring direct descriptors: they live in fixed-file tables
     of the rings, not in the process descriptor table, so ``max_connections`` may exceed ``RLIMIT_NOFILE``.
@@ -167,6 +172,7 @@ async def listen(
             table_size=table_size,
             wait_min=wait_min,
             wait_max=wait_max,
+            lazy_rings=lazy_rings,
         )
     except OSError as exc:
         raise RuntimeError(f'io_uring is not available here: {exc}') from exc
