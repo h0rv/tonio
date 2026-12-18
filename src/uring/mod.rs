@@ -65,6 +65,8 @@ const T_RWAKE: u64 = 8;
 const BGID: u16 = 1;
 const MAX_RINGS: u32 = 16;
 const RETRY_ACCEPT_AFTER: Duration = Duration::from_millis(50);
+const RETRY_RING_AFTER: Duration = Duration::from_secs(1);
+const SLOT_CHUNK: u32 = 1024;
 
 #[inline]
 fn tag(op: u64, gn: u32, slot: u32) -> u64 {
@@ -86,6 +88,21 @@ struct Config {
     //: accepted sockets are direct descriptors in each ring's fixed-file table, not process
     //  descriptors. `Conn::fd` then holds the index in the table of `Conn::ring`.
     direct: bool,
+    //: connection records, in use or not, that the transport may hold
+    slots: u32,
+    //: rings are added while connections need them, up to this many
+    max_rings: u32,
+    ring: RingOptions,
+}
+
+/// What it takes to open one more ring like the first.
+#[derive(Clone, Copy)]
+struct RingOptions {
+    raw: Options,
+    buffers: u32,
+    buffer_size: u32,
+    //: entries of the fixed-file table, zero without direct descriptors
+    table: u32,
 }
 
 #[derive(Default, Clone)]
@@ -230,6 +247,37 @@ struct RingState {
 }
 
 impl RingState {
+    /// Open ring number `k`. Rings after the first get an eventfd, which ring 0 polls.
+    fn open(o: &RingOptions, direct: bool, k: usize) -> io::Result<Self> {
+        let raw = Raw::open(&o.raw)?;
+        let bufs = BufRing::new(raw.fd, o.buffers, o.buffer_size, BGID)?;
+        let mut ring = Self {
+            raw,
+            bufs,
+            backlog: VecDeque::new(),
+            efd: -1,
+            wake: false,
+            wake_armed: false,
+            table: o.table,
+            used: 0,
+            accepts: 0,
+        };
+        if direct {
+            ring.raw
+                .register_files_sparse(o.table)
+                .map_err(|e| io::Error::new(e.kind(), format!("registering a fixed-file table of {} entries: {e}", o.table)))?;
+            if k > 0 {
+                // SAFETY: plain eventfd creation, checked below. The ring owns it from here and closes it on drop.
+                ring.efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+                if ring.efd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                ring.raw.register_eventfd(ring.efd)?;
+            }
+        }
+        Ok(ring)
+    }
+
     /// Accepts this ring can still take. With `margin`, an eighth of the table (1,024 at most) stays free.
     fn room(&self, margin: bool) -> u32 {
         let keep = if margin { (self.table / 8).min(1024) } else { 0 };
@@ -259,6 +307,7 @@ struct Inner {
     accept_paused: bool,
     accept_retry_at: Option<Instant>,
     accept_probing: bool,
+    ring_retry_at: Option<Instant>,
     starved: Vec<(u32, u32)>,
     notes: Vec<(u32, u32, Note)>,
     graveyard: Vec<Py<PyAny>>,
@@ -674,7 +723,14 @@ impl Inner {
                 //  next ring before a table is nearly full. The second pass uses the margins
                 //  once every ring has reached its own.
                 for margin in [true, false] {
-                    for k in 0..self.rings.len() {
+                    let mut k = 0;
+                    loop {
+                        if k == self.rings.len() {
+                            //: every ring is at its margin: open the next ring before the margins are used
+                            if !(margin && self.listeners[i].inflight < target && self.add_ring()) {
+                                break;
+                            }
+                        }
                         while self.listeners[i].inflight < target && self.rings[k].room(margin) > 0 {
                             self.listeners[i].inflight += 1;
                             self.listeners[i].per_ring[k] += 1;
@@ -690,6 +746,7 @@ impl Inner {
                                 }],
                             );
                         }
+                        k += 1;
                     }
                 }
             } else if self.listeners[i].inflight > 0 && !self.listeners[i].cancel_sent {
@@ -744,7 +801,39 @@ impl Inner {
     }
 
     fn next_slot(&mut self) -> Option<u32> {
+        if self.free.is_empty() {
+            //: records are made as connections arrive, so a high limit costs nothing until it is used
+            let have = self.conns.len() as u32;
+            let more = (self.cfg.slots - have).min(SLOT_CHUNK);
+            self.conns.resize_with((have + more) as usize, Conn::default);
+            self.free.extend((have..have + more).rev());
+        }
         self.free.pop()
+    }
+
+    /// Open one more ring when every ring has reached its margin. A failure is retried after a second.
+    fn add_ring(&mut self) -> bool {
+        let k = self.rings.len();
+        if !self.cfg.direct || k as u32 >= self.cfg.max_rings || self.ring_retry_at.is_some_and(|t| Instant::now() < t) {
+            return false;
+        }
+        let began = Instant::now();
+        match RingState::open(&self.cfg.ring, true, k) {
+            Ok(ring) => {
+                self.rings.push(ring);
+                for l in &mut self.listeners {
+                    l.per_ring.push(0);
+                }
+                self.ring_retry_at = None;
+                eprintln!("tonio: opened ring {k} in {} ms", began.elapsed().as_millis());
+                true
+            }
+            Err(err) => {
+                self.ring_retry_at = Some(Instant::now() + RETRY_RING_AFTER);
+                eprintln!("tonio: opening ring {k} failed: {err}");
+                false
+            }
+        }
     }
 
     fn timeout(&self) -> Option<Duration> {

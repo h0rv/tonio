@@ -221,6 +221,7 @@ pub(super) struct Raw {
     head: u32,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Options {
     pub entries: u32,
     pub cq_entries: u32,

@@ -223,44 +223,18 @@ impl Uring {
         } else {
             (0, 1)
         };
-        let mut rings = Vec::new();
-        for k in 0..nrings {
-            let raw = Raw::open(&Options {
+        let ring = RingOptions {
+            raw: Options {
                 entries,
                 cq_entries,
                 defer_taskrun,
-            })
-            .map_err(io_err)?;
-            let bufs = BufRing::new(raw.fd, buffers, buffer_size, BGID).map_err(io_err)?;
-            let mut efd = -1;
-            if direct {
-                raw.register_files_sparse(table).map_err(|e| {
-                    PyOSError::new_err((e.raw_os_error().unwrap_or(0), format!("registering a fixed-file table of {table} entries: {e}")))
-                })?;
-                if k > 0 {
-                    // SAFETY: plain eventfd creation, checked below.
-                    efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-                    if efd < 0 {
-                        return Err(io_err(io::Error::last_os_error()));
-                    }
-                }
-            }
-            let ring = RingState {
-                raw,
-                bufs,
-                backlog: VecDeque::new(),
-                efd,
-                wake: false,
-                wake_armed: false,
-                table,
-                used: 0,
-                accepts: 0,
-            };
-            if efd >= 0 {
-                ring.raw.register_eventfd(efd).map_err(io_err)?;
-            }
-            rings.push(ring);
-        }
+            },
+            buffers,
+            buffer_size,
+            table,
+        };
+        //: more rings are opened when connections need them
+        let rings = vec![RingState::open(&ring, direct, 0).map_err(io_err)?];
         let cfg = Config {
             multishot,
             max_connections,
@@ -272,22 +246,24 @@ impl Uring {
             wait_min,
             idle_timeout,
             direct,
+            slots,
+            max_rings: nrings,
+            ring,
         };
-        let mut conns = Vec::new();
-        conns.resize_with(slots as usize, Conn::default);
         let mut inner = Box::new(Inner {
             rings,
             cfg,
             mio_fd,
             mio_armed: false,
             mio_pending: false,
-            conns,
-            free: (0..slots).rev().collect(),
+            conns: Vec::new(),
+            free: Vec::new(),
             open: 0,
             listeners: Vec::new(),
             accept_paused: false,
             accept_retry_at: None,
             accept_probing: false,
+            ring_retry_at: None,
             starved: Vec::new(),
             notes: Vec::new(),
             graveyard: Vec::new(),
@@ -326,7 +302,7 @@ impl Uring {
                 l.per_ring = vec![0; nrings];
             }
             let total = (r.listeners.len() + listeners.len()) as u32 * r.cfg.accept_depth;
-            let headroom = r.conns.len() as u32 - r.cfg.max_connections;
+            let headroom = r.cfg.slots - r.cfg.max_connections;
             if total > headroom {
                 return Err(PyValueError::new_err(format!(
                     "listeners x accept_depth ({total}) must not exceed headroom ({headroom}): that many accepts can land after the cap is reached"
@@ -352,7 +328,7 @@ impl Uring {
         let event = Py::new(py, Event::new())?;
         with(|r| {
             let total = (r.listeners.len() + listeners.len()) as u32 * r.cfg.accept_depth;
-            let headroom = r.conns.len() as u32 - r.cfg.max_connections;
+            let headroom = r.cfg.slots - r.cfg.max_connections;
             if total > headroom {
                 return Err(PyValueError::new_err(format!(
                     "listeners x accept_depth ({total}) must not exceed headroom ({headroom}): that many accepts can land after the cap is reached"
@@ -446,9 +422,9 @@ fn collect_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
             let queued: usize = r.conns.iter().map(|c| c.q.len()).sum();
             let ready: usize = r.conns.iter().filter(|c| c.ready.is_some()).count();
             [
-                ("slots", r.conns.len()),
+                ("slots", r.cfg.slots as usize),
                 ("slots_used", used),
-                ("slots_free", r.free.len()),
+                ("slots_free", r.cfg.slots as usize - r.conns.len() + r.free.len()),
                 ("starved", r.starved.len()),
                 ("notes", r.notes.len()),
                 ("graveyard", r.graveyard.len()),
