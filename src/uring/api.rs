@@ -40,6 +40,43 @@ impl Transport {
         })
     }
 
+    /// Queue one HTTP/1 response. The caller supplies the status line and headers without
+    /// a trailing CRLF or Content-Length, just as for the Python HTTP writer.
+    fn write_http(
+        &self,
+        py: Python<'_>,
+        status: &Bound<'_, PyBytes>,
+        payload: &Bound<'_, PyBytes>,
+        close: bool,
+    ) -> PyResult<()> {
+        let (status, body) = (status.as_bytes(), payload.as_bytes());
+        let mut decimal = [0u8; 20];
+        let mut n = body.len();
+        let mut at = decimal.len();
+        loop {
+            at -= 1;
+            decimal[at] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        let tail: &[u8] = if close { b"\r\nConnection: close\r\n\r\n" } else { b"\r\n\r\n" };
+        let parts = [status, b"\r\nContent-Length: ", &decimal[at..], tail, body];
+        let size = parts.iter().try_fold(0usize, |sum, part| sum.checked_add(part.len()));
+        let size = size.filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| PyValueError::new_err("HTTP response too large"))?;
+        let frame = PyBytes::new_with(py, size, |out| {
+            let mut start = 0;
+            for part in parts {
+                out[start..start + part.len()].copy_from_slice(part);
+                start += part.len();
+            }
+            Ok(())
+        })?;
+        self.write(&frame)
+    }
+
     /// Send what is queued, then close. Reading stops at once.
     fn close(&self) -> PyResult<()> {
         with(|r| {
