@@ -186,6 +186,9 @@ impl Uring {
         if max_connections == 0 || !entries.is_power_of_two() || low_water > high_water || wait_min == 0 {
             return Err(PyValueError::new_err("invalid io_uring transport settings"));
         }
+        if cqe_budget == 0 {
+            return Err(PyValueError::new_err("cqe_budget must be positive"));
+        }
         if lazy_rings && !defer_taskrun {
             return Err(PyValueError::new_err("lazy_rings needs defer_taskrun"));
         }

@@ -63,15 +63,13 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
         }
         r.cfg.lazy_rings
     });
-    //: lazy rings submit and collect here, before the wait. What they collect is dispatched
-    //  after the wait, together with ring 0's completions, so one pass takes one batch.
+    //: Collect first so ready work on any ring prevents a blocking wait on ring 0.
     if lazy {
         enter_others();
     }
     let prep = inner(|r| {
         let mut overflowed = false;
         let mut others = false;
-        let mut held = false;
         for k in 0..r.rings.len() {
             r.refill_from_backlog(k);
             let ring = &r.rings[k];
@@ -79,9 +77,11 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
             overflowed |= ring.raw.cq_overflowed();
             others |= !ring.backlog.is_empty();
             if k > 0 {
-                //: A partial submit or a refill after enter_others needs another pass.
-                others |= ring.raw.pending() > 0 || (!lazy && ring.wake);
-                held |= ring.raw.cq_ready();
+                //: A partial submit or new deferred work needs another pass. Never wait
+                //  for a fuller batch on ring 0 with completions ready on another ring.
+                others |= ring.raw.pending() > 0
+                    || ring.raw.cq_ready()
+                    || if lazy { ring.raw.taskrun_pending() } else { ring.wake };
             }
         }
         if overflowed {
@@ -108,10 +108,6 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
             (None, Some(b)) if r.cfg.wait_min > 1 => Some(b),
             (a, _) => a,
         };
-        //: A timer deadline is not a batching limit. Without an explicit cap, dispatch
-        //  ready completions now, even when the next timer is a long way off.
-        let batch = lazy && r.cfg.wait_min > 1 && r.cfg.wait_max.is_some();
-        let busy = busy || (held && !batch);
         r.stats.enters += 1;
         let first = &r.rings[0].raw;
         let to_submit = first.pending();
@@ -234,7 +230,8 @@ fn drain(py: Python<'_>, ring: usize, budget: usize) {
     while handled < budget {
         let n = inner(|r| {
             let mut n = 0;
-            while n < batch.len() {
+            let take = batch.len().min(budget - handled);
+            while n < take {
                 match r.rings[ring].raw.peek() {
                     Some(c) => {
                         batch[n] = c;

@@ -151,8 +151,8 @@ async def listen(
     seconds pass, so a busy server handles more requests per pass and enters the kernel less often.
 
     With ``lazy_rings=True``, the loop enters each extra ring at most once per pass and skips idle rings.
-    With ``wait_min`` above one and ``wait_max`` set, the loop can hold completions from extra rings
-    until the first ring finishes its wait. This saves system calls but can delay replies.
+    The loop checks for ready completions on every ring before it waits on the first ring.
+    A completion that arrives during the wait may still need the next pass.
 
     With ``direct=True`` accepted sockets are io_uring direct descriptors: they live in fixed-file tables
     of the rings, not in the process descriptor table, so ``max_connections`` may exceed ``RLIMIT_NOFILE``.
