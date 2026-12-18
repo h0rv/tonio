@@ -137,12 +137,17 @@ async def listen(
     direct: bool = False,
     table_size: int | None = None,
     listeners: int = 1,
+    wait_min: int = 1,
+    wait_max: float | None = None,
 ) -> list[UringListener]:
     """Create this thread's ring and listen on it. One listener serves every address of the host.
 
     ``listeners`` sockets share each address through ``SO_REUSEPORT``. A listen queue holds at most
     ``net.core.somaxconn`` connections, and 64 accepts stay in flight per socket, so more sockets hold more
     waiting connections and accept faster during a burst.
+
+    With ``wait_min`` above one, an idle loop sleeps until that many completions are ready or ``wait_max``
+    seconds pass, so a busy server handles more requests per pass and enters the kernel less often.
 
     With ``direct=True`` accepted sockets are io_uring direct descriptors: they live in fixed-file tables
     of the rings, not in the process descriptor table, so ``max_connections`` may exceed ``RLIMIT_NOFILE``.
@@ -156,7 +161,12 @@ async def listen(
     """
     try:
         ring = Uring(
-            max_connections=max_connections, idle_timeout=idle_timeout, direct=direct, table_size=table_size
+            max_connections=max_connections,
+            idle_timeout=idle_timeout,
+            direct=direct,
+            table_size=table_size,
+            wait_min=wait_min,
+            wait_max=wait_max,
         )
     except OSError as exc:
         raise RuntimeError(f'io_uring is not available here: {exc}') from exc

@@ -83,6 +83,8 @@ struct Config {
     low_water: usize,
     cqe_budget: usize,
     wait_min: u32,
+    //: with wait_min above one, the longest a wait holds completions back for a fuller pass
+    wait_max: Option<Duration>,
     //: connections that stay idle this long are closed. `None` costs nothing.
     idle_timeout: Option<Duration>,
     //: accepted sockets are direct descriptors in each ring's fixed-file table, not process

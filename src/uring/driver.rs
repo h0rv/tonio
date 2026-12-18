@@ -89,6 +89,11 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
             (None, Some(at)) => Some(at.saturating_duration_since(Instant::now())),
             (a, None) => a,
         };
+        let limit = match (limit, r.cfg.wait_max) {
+            (Some(a), Some(b)) if r.cfg.wait_min > 1 => Some(a.min(b)),
+            (None, Some(b)) if r.cfg.wait_min > 1 => Some(b),
+            (a, _) => a,
+        };
         r.stats.enters += 1;
         Prep {
             fd: r.rings[0].raw.fd,

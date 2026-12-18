@@ -155,7 +155,7 @@ impl Uring {
     #[pyo3(signature = (
         entries = 4096, cq_entries = 65536, buffers = 4096, buffer_size = 1024, multishot = false,
         defer_taskrun = true, max_connections = 60_000, accept_depth = 64, headroom = 2048, resume_gap = None,
-        high_water = 262_144, low_water = 65_536, cqe_budget = 4096, wait_min = 1, idle_timeout = None,
+        high_water = 262_144, low_water = 65_536, cqe_budget = 4096, wait_min = 1, wait_max = None, idle_timeout = None,
         direct = false, table_size = None
     ))]
     fn new(
@@ -174,6 +174,7 @@ impl Uring {
         low_water: usize,
         cqe_budget: usize,
         wait_min: u32,
+        wait_max: Option<f64>,
         idle_timeout: Option<f64>,
         direct: bool,
         table_size: Option<u32>,
@@ -244,6 +245,11 @@ impl Uring {
             low_water,
             cqe_budget,
             wait_min,
+            wait_max: match wait_max {
+                None => None,
+                Some(s) if s.is_finite() && s > 0.0 => Some(Duration::from_secs_f64(s)),
+                Some(_) => return Err(PyValueError::new_err("wait_max must be a positive number of seconds")),
+            },
             idle_timeout,
             direct,
             slots,
