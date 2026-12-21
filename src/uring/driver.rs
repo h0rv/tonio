@@ -125,9 +125,9 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
             skip,
         }
     });
-    //: the other rings submit first and without waiting. Their completions reach this thread
-    //  through the eventfd poll on ring 0, so the wait below cannot sleep through them.
-    if !lazy {
+    // Submit to the other rings before a blocking wait so their eventfds can wake ring 0.
+    // On a nonblocking pass the collection below already enters every occupied ring.
+    if !lazy && prep.min_complete > 0 {
         enter_others();
     }
     let result = if prep.skip {
