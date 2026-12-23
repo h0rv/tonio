@@ -68,9 +68,8 @@ const MAX_RINGS: u32 = 16;
 const RETRY_ACCEPT_AFTER: Duration = Duration::from_millis(50);
 const RETRY_RING_AFTER: Duration = Duration::from_secs(1);
 const SLOT_CHUNK: u32 = 1024;
-//: receives renewed, and connection records looked at, in one pass
-const RENEW_BATCH: usize = 128;
-const RENEW_SCAN: usize = 4096;
+//: most receives renewed in one pass
+const RENEW_BATCH: usize = 32;
 
 #[inline]
 fn tag(op: u64, gn: u32, slot: u32) -> u64 {
@@ -336,6 +335,8 @@ struct Inner {
     sweep_at: Option<Instant>,
     //: direct descriptors closed since the last renewal of receives began
     released: u32,
+    //: connection records that the renewal under way may look at now
+    renew_due: usize,
     //: counts the renewals
     epoch: u32,
     //: the next connection record that the renewal under way looks at
@@ -692,6 +693,11 @@ impl Inner {
         let r = &mut self.rings[ring];
         r.used = r.used.saturating_sub(1);
         self.released = self.released.saturating_add(1);
+        if self.renew_at.is_some() {
+            //: The renewal keeps step with the closes, because a burst of it would delay requests. It ends when
+            //  about half of the next `renew_after` closes have happened.
+            self.renew_due += 1 + 2 * self.conns.len() / self.cfg.renew_after as usize;
+        }
         self.sync_accepts();
     }
 
@@ -702,12 +708,13 @@ impl Inner {
             Some(at) => at,
             None if self.cfg.renew_after > 0 && self.released >= self.cfg.renew_after => {
                 self.released = 0;
+                self.renew_due = 0;
                 self.epoch = self.epoch.wrapping_add(1);
                 0
             }
             None => return,
         };
-        let end = self.conns.len().min(from + RENEW_SCAN);
+        let end = self.conns.len().min(from + self.renew_due);
         let mut at = from;
         let mut left = RENEW_BATCH;
         while at < end && left > 0 {
@@ -719,6 +726,7 @@ impl Inner {
             }
             at += 1;
         }
+        self.renew_due -= at - from;
         self.renew_at = (at < self.conns.len()).then_some(at);
     }
 

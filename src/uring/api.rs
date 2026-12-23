@@ -184,7 +184,7 @@ impl Uring {
         entries = 4096, cq_entries = 65536, buffers = 4096, buffer_size = 1024, multishot = false,
         defer_taskrun = true, max_connections = 60_000, accept_depth = 64, headroom = 2048, resume_gap = None,
         high_water = 262_144, low_water = 65_536, cqe_budget = 4096, wait_min = 1, wait_max = None, idle_timeout = None,
-        direct = false, table_size = None, lazy_rings = false, renew_after = 16_384
+        direct = false, table_size = None, lazy_rings = false, renew_after = 32_768
     ))]
     fn new(
         py: Python<'_>,
@@ -316,6 +316,7 @@ impl Uring {
             now: Instant::now(),
             sweep_at: idle_timeout.map(|t| Instant::now() + (t / 4).clamp(Duration::from_millis(5), Duration::from_secs(5))),
             released: 0,
+            renew_due: 0,
             epoch: 0,
             renew_at: None,
             stats: Stats::default(),
