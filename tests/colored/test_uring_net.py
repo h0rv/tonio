@@ -1620,6 +1620,11 @@ def test_direct_full_tables_stop_accepting_and_nobody_is_reset():
         ring = Uring(direct=True, table_size=16, max_connections=40, headroom=16, accept_depth=8, resume_gap=4)
         sock, port = await serve_echo(ring, Reply)
         await t.spawn_blocking(flood, port)
+        #: the last client has closed its end, and the loop may not have seen that yet
+        for _ in range(300):
+            if ring.open_connections() == 0:
+                break
+            await t.sleep(0.01)
         stats = ring.stats()
         ring.close()
         sock.close()
@@ -1630,6 +1635,117 @@ def test_direct_full_tables_stop_accepting_and_nobody_is_reset():
     assert stats['rejected'] == 0 and stats['accept_errors'] == 0 and stats['accept_pauses'] > 0
     assert stats['accepted'] == total and stats['table_used'] == 0
     assert stats['peak_open'] <= 40 + 8
+
+
+@pytest.mark.parametrize('waits', [{}, {'wait_min': 8, 'wait_max': 0.004}])
+def test_direct_a_long_listen_queue_never_takes_more_connections_than_there_are_records(waits):
+    """Every connection waits in the listen queue before the first accept, so accepts can take many at once."""
+    n = 200
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+
+    def talk(clients):
+        for i, c in enumerate(clients):
+            c.settimeout(20)
+            c.sendall(b'%d' % i)
+            assert recv_exact(c, len(b'%d' % i)) == b'%d' % i
+            c.close()
+
+    async def main():
+        ring = Uring(direct=True, table_size=8192, max_connections=30, headroom=16, accept_depth=8, **waits)
+        sock = listener()
+        clients = [socket.create_connection(sock.getsockname()) for _ in range(n)]
+        ring.serve([sock], Echo)
+        await t.spawn_blocking(talk, clients)
+        for _ in range(300):
+            if ring.open_connections() == 0:
+                break
+            await t.sleep(0.01)
+        stats = ring.stats()
+        ring.close()
+        sock.close()
+        return stats
+
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, 8192), hard))
+    try:
+        stats = run(main)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert stats['rejected'] == 0 and stats['accept_errors'] == 0 and stats['peak_open'] <= 30 + 16
+    assert stats['accepted'] == n and stats['table_used'] == 0
+
+
+def newest_first_order(requests, **options):
+    """Hold the loop while `requests` clients send one number each, and return the order of the answers."""
+    order = []
+
+    class Numbered(Echo):
+        def data_received(self, data):
+            order.append(int(data))
+            super().data_received(data)
+
+    async def main():
+        ring = Uring(**options)
+        sock, port = await serve_echo(ring, Numbered)
+        clients = [socket.create_connection((HOST, port)) for _ in range(requests)]
+        for _ in range(300):
+            if ring.open_connections() == requests:
+                break
+            await t.sleep(0.01)
+        for i, c in enumerate(clients):
+            c.sendall(b'%d' % i)
+        time.sleep(0.05)
+        for _ in range(300):
+            if len(order) == requests:
+                break
+            await t.sleep(0.01)
+        for i, c in enumerate(clients):
+            c.settimeout(5)
+            assert recv_exact(c, len(b'%d' % i)) == b'%d' % i
+            c.close()
+        ring.close()
+        sock.close()
+        return order
+
+    return run(main)
+
+
+def test_newest_first_answers_the_latest_requests_first():
+    assert newest_first_order(20, newest_first=4) == list(range(19, -1, -1))
+
+
+def test_newest_first_gives_overdue_requests_every_fourth_answer():
+    assert newest_first_order(8, newest_first=8, overdue=0) == [7, 6, 5, 0, 4, 3, 2, 1]
+
+
+def test_newest_first_keeps_the_order_within_a_connection():
+    parts = [b'%03d' % i for i in range(300)]
+
+    def client(port):
+        with socket.create_connection((HOST, port)) as c:
+            c.settimeout(20)
+            c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            for part in parts:
+                c.sendall(part)
+            return recv_exact(c, 3 * len(parts))
+
+    async def main():
+        ring = Uring(newest_first=2, multishot=True)
+        sock, port = await serve_echo(ring, Echo)
+        got = await t.spawn_blocking(client, port)
+        ring.close()
+        sock.close()
+        return got
+
+    assert run(main) == b''.join(parts)
+
+
+@pytest.mark.parametrize('overdue', [-1.0, float('nan')])
+def test_overdue_must_be_a_time(overdue):
+    async def main():
+        with pytest.raises(ValueError, match='overdue'):
+            Uring(newest_first=1, overdue=overdue)
+
+    run(main)
 
 
 def test_direct_slots_are_reused_across_churn_and_close_releases_them():
@@ -1747,7 +1863,7 @@ def test_direct_default_table_follows_the_soft_descriptor_limit():
     async def main():
         resource.setrlimit(resource.RLIMIT_NOFILE, (4096, hard))
         try:
-            ring = Uring(direct=True, max_connections=5000, headroom=64, accept_depth=8)
+            ring = Uring(direct=True, max_connections=5000, headroom=64, accept_depth=8, open_rings=True)
             stats = ring.stats()
             ring.close()
             return stats
@@ -1755,8 +1871,7 @@ def test_direct_default_table_follows_the_soft_descriptor_limit():
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
     stats = run(main)
-    #: the second ring opens only when connections need it
-    assert stats['rings'] == 1 and stats['table_slots'] == 4096
+    assert stats['rings'] == 2 and stats['table_slots'] == 2 * 4096
 
 
 def test_direct_a_connection_on_a_later_ring_wakes_a_sleeping_loop():
@@ -1783,6 +1898,7 @@ def test_direct_a_connection_on_a_later_ring_wakes_a_sleeping_loop():
         return stats
 
     stats = run(main)
+    #: the first ring keeps an eighth of its 64 entries free, so the last of the 70 is on the second one
     assert stats['rings'] == 2 and answered and answered[0] < 0.25
 
 

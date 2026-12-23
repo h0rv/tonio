@@ -36,6 +36,7 @@ use std::{
     collections::VecDeque,
     io,
     os::fd::RawFd,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -68,12 +69,28 @@ const MAX_RINGS: u32 = 16;
 const RETRY_ACCEPT_AFTER: Duration = Duration::from_millis(50);
 const RETRY_RING_AFTER: Duration = Duration::from_secs(1);
 const SLOT_CHUNK: u32 = 1024;
+//: most connections one pass takes from one listener when it accepts only those that wait
+const COUNT_MAX: u32 = 128;
 //: most receives renewed in one pass
 const RENEW_BATCH: usize = 32;
 
 #[inline]
 fn tag(op: u64, gn: u32, slot: u32) -> u64 {
     op << 56 | (gn as u64 & 0xFF_FFFF) << 32 | slot as u64
+}
+
+/// Ask the processor to load `len` bytes into its cache. Does nothing on other processors than x86-64.
+#[inline]
+#[allow(unused_variables)]
+fn load_early(p: *const u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        for at in (0..len).step_by(64) {
+            // SAFETY: a prefetch reads nothing the program can see and never faults.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(at).cast::<i8>()) };
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -105,6 +122,13 @@ struct Config {
     //  connection, so after this many closes the receives armed before them are cancelled and armed again.
     //  Zero never renews.
     renew_after: u32,
+    //: received requests wait in a list, and each pass answers this many, newest first. Zero answers all, in order.
+    newest_first: usize,
+    //: with `newest_first`, the oldest request gets every fourth answer once it has waited this long
+    overdue: Duration,
+    //: accept only connections that already wait, because an accept that finds none costs the kernel a
+    //  socket and a file that it frees again. Nothing announces them, so this needs a wait with a time limit.
+    count_waiting: bool,
     ring: RingOptions,
 }
 
@@ -116,6 +140,8 @@ struct RingOptions {
     buffer_size: u32,
     //: entries of the fixed-file table, zero without direct descriptors
     table: u32,
+    //: rings after the first have an eventfd that ends the wait on the first one
+    wakes: bool,
 }
 
 #[derive(Default, Clone)]
@@ -124,6 +150,8 @@ struct Stats {
     blocking_enters: u64,
     other_enters: u64,
     skipped_enters: u64,
+    http_direct: u64,
+    http_adopted: u64,
     sqes: u64,
     cqes: u64,
     cq_accept: u64,
@@ -147,11 +175,13 @@ struct Stats {
     streams_accepted: u64,
 }
 
-/// What an accepted connection becomes: a callback protocol, or a stream that goes to the
-/// acceptor with the given index.
+/// What an accepted connection becomes: a callback protocol, a stream that goes to the acceptor
+/// with the given index, or a connection that the driver answers with that entry of
+/// `Inner::https`.
 enum Kind {
     Proto(Py<PyAny>),
     Stream(usize),
+    Http(u8),
 }
 
 /// Accepted streams that no coroutine has taken yet, and the event that wakes the one
@@ -173,6 +203,20 @@ struct Listener {
     //: accept entries in flight on each ring (direct mode only ever uses more than ring 0)
     per_ring: Vec<u32>,
     cancel_sent: bool,
+    //: with `count_waiting`, connections to accept now. Zero outside `accept_waiting`.
+    waiting: u32,
+}
+
+/// Who gets the bytes of a connection that is not a stream.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum DataTo {
+    /// The protocol object, through `data_fn`.
+    #[default]
+    Protocol,
+    /// The driver answers HTTP requests itself.
+    Http,
+    /// As `Http`, and the reply to one request is pending.
+    HttpBusy,
 }
 
 #[derive(Default)]
@@ -187,6 +231,9 @@ struct Conn {
     recv_armed: bool,
     //: the value of `Inner::epoch` when the receive was armed
     epoch: u32,
+    //: a completed receive waits in `Inner::ready`, and later ones of this connection wait here, in order
+    queued: bool,
+    later: Vec<(Cqe, Option<Py<PyBytes>>)>,
     cancel_sent: bool,
     paused: bool,
     eof: bool,
@@ -204,6 +251,9 @@ struct Conn {
     q: send_queue::SendQueue<Py<PyBytes>>,
     proto: Option<Py<PyAny>>,
     data_fn: Option<Py<PyAny>>,
+    data_to: DataTo,
+    //: the entry of `Inner::https` that answers this connection
+    http: u8,
     transport: Option<Py<Transport>>,
     //: stream mode: a coroutine reads and writes, nothing is called back
     stream: bool,
@@ -284,7 +334,7 @@ impl RingState {
             ring.raw
                 .register_files_sparse(o.table)
                 .map_err(|e| io::Error::new(e.kind(), format!("registering a fixed-file table of {} entries: {e}", o.table)))?;
-            if k > 0 {
+            if k > 0 && o.wakes {
                 // SAFETY: plain eventfd creation, checked below. The ring owns it from here and closes it on drop.
                 ring.efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
                 if ring.efd < 0 {
@@ -327,6 +377,7 @@ struct Inner {
     accept_probing: bool,
     ring_retry_at: Option<Instant>,
     starved: Vec<(u32, u32)>,
+    ready: VecDeque<(Cqe, usize, Instant, Option<Py<PyBytes>>)>,
     notes: Vec<(u32, u32, Note)>,
     graveyard: Vec<Py<PyAny>>,
     acceptors: Vec<Acceptor>,
@@ -341,6 +392,7 @@ struct Inner {
     epoch: u32,
     //: the next connection record that the renewal under way looks at
     renew_at: Option<usize>,
+    https: Vec<Rc<native::Http>>,
     stats: Stats,
 }
 
@@ -448,6 +500,39 @@ impl Inner {
         self.conns
             .get(slot as usize)
             .is_some_and(|c| c.used && c.gn & 0xFF_FFFF == gn & 0xFF_FFFF)
+    }
+
+    /// The connection record of a receive or send completion.
+    fn conn_of(&self, cqe: &Cqe) -> Option<&Conn> {
+        matches!(cqe.user_data >> 56, T_RECV | T_SEND)
+            .then(|| self.conns.get(cqe.user_data as u32 as usize))
+            .flatten()
+    }
+
+    /// Before completion `i` of a batch is handled, load what the ones after it will touch.
+    fn prefetch(&self, batch: &[Cqe], i: usize) {
+        if let Some(c) = batch.get(i + 8).and_then(|cqe| self.conn_of(cqe)) {
+            load_early(std::ptr::from_ref(c).cast::<u8>(), size_of::<Conn>());
+        }
+        if let Some(c) = batch.get(i + 4).and_then(|cqe| self.conn_of(cqe)) {
+            if let Some(f) = &c.data_fn {
+                load_early(f.as_ptr().cast::<u8>(), 64);
+            }
+            if let Some(b) = c.q.front() {
+                load_early(b.as_ptr().cast::<u8>(), 64);
+            }
+        }
+    }
+
+    /// How the driver answers a live connection, and whether a reply is pending. `None` with a protocol.
+    fn http_of(&self, slot: u32) -> Option<(Rc<native::Http>, bool)> {
+        let c = &self.conns[slot as usize];
+        let busy = match c.data_to {
+            DataTo::Http => false,
+            DataTo::HttpBusy => true,
+            _ => return None,
+        };
+        (!c.dead).then(|| (self.https[c.http as usize].clone(), busy))
     }
 
     fn arm_mio(&mut self) {
@@ -766,6 +851,38 @@ impl Inner {
         !self.accept_paused && self.accept_retry_at.is_none()
     }
 
+    /// Arm one accept for every connection that waits now. Whether accepts were queued.
+    fn accept_waiting(&mut self) -> bool {
+        if !self.accept_allowed() {
+            return false;
+        }
+        let depth = self.cfg.accept_depth;
+        let mut any = false;
+        //: a connection without a record can only be reset, so all listeners together take no more than fit
+        let mut left = self.free_records();
+        for l in &mut self.listeners {
+            if l.wanted && !l.closed {
+                //: without a count, accepts stay armed as usual
+                l.waiting = raw::waiting_on(l.fd).unwrap_or(depth).min(COUNT_MAX).min(l.inflight + left);
+                left -= l.waiting.saturating_sub(l.inflight);
+                any |= l.waiting > l.inflight;
+            }
+        }
+        if any {
+            self.sync_accepts();
+        }
+        for l in &mut self.listeners {
+            l.waiting = 0;
+        }
+        any
+    }
+
+    /// Connection records that no connection and no accept in flight needs.
+    fn free_records(&self) -> u32 {
+        let armed: u32 = self.listeners.iter().map(|l| l.inflight).sum();
+        self.cfg.slots.saturating_sub(self.open + armed)
+    }
+
     fn sync_accepts(&mut self) {
         let allowed = self.accept_allowed();
         let depth = self.cfg.accept_depth;
@@ -779,7 +896,12 @@ impl Inner {
                 //  of single-shot accepts bounds the overshoot by that number.
                 //: after a failed accept (out of descriptors or memory) one accept probes until one succeeds,
                 //  so a retry costs one failure and not a whole depth of them
-                let target = if self.accept_probing { 1 } else { depth.max(1) };
+                let target = match (self.cfg.count_waiting, self.accept_probing) {
+                    (true, true) => l.waiting.min(1),
+                    (true, false) => l.waiting,
+                    (false, true) => 1,
+                    (false, false) => depth.max(1),
+                };
                 let fd = l.fd;
                 if !direct {
                     while self.listeners[i].inflight < target {
@@ -880,6 +1002,51 @@ impl Inner {
         }
     }
 
+    /// Keep a completed receive for later. False when its connection is gone and it can be handled now.
+    fn keep(&mut self, py: Python<'_>, cqe: Cqe, ring: usize) -> bool {
+        let slot = cqe.user_data as u32;
+        if !self.conn_live(slot, (cqe.user_data >> 32) as u32 & 0xFF_FFFF) {
+            return false;
+        }
+        //: a cancelled receive is armed again at once, so that it takes no request's place in the list
+        if cqe.res == -libc::ECANCELED && !self.conns[slot as usize].queued {
+            return false;
+        }
+        //: a copy, so that the buffer can receive the next request while this one waits
+        let mut data = None;
+        if cqe.res > 0 && cqe.flags & CQE_F_BUFFER != 0 {
+            let bid = (cqe.flags >> 16) as u16;
+            let len = cqe.res as usize;
+            // SAFETY: the kernel filled len bytes and the buffer is not handed back yet.
+            let bytes = unsafe { std::slice::from_raw_parts(self.rings[ring].bufs.get(bid, len), len) };
+            data = Some(PyBytes::new(py, bytes).unbind());
+            self.rings[ring].bufs.add(bid);
+        }
+        let c = &mut self.conns[slot as usize];
+        if c.queued {
+            c.later.push((cqe, data));
+        } else {
+            c.queued = true;
+            self.ready.push_back((cqe, ring, Instant::now(), data));
+        }
+        true
+    }
+
+    /// The next receive to answer, with the later ones of the same connection. The oldest one gets a share, so none waits forever.
+    #[allow(clippy::type_complexity)]
+    fn take_ready(&mut self, n: usize) -> Option<(Cqe, usize, Option<Py<PyBytes>>, Vec<(Cqe, Option<Py<PyBytes>>)>)> {
+        let front = n % 4 == 3 && self.ready.front()?.2.elapsed() >= self.cfg.overdue;
+        let (cqe, ring, _, data) = if front { self.ready.pop_front()? } else { self.ready.pop_back()? };
+        let slot = cqe.user_data as u32;
+        if !self.conn_live(slot, (cqe.user_data >> 32) as u32 & 0xFF_FFFF) {
+            //: the slot may belong to a new connection with receives of its own in the list
+            return Some((cqe, ring, data, Vec::new()));
+        }
+        let c = &mut self.conns[slot as usize];
+        c.queued = false;
+        Some((cqe, ring, data, std::mem::take(&mut c.later)))
+    }
+
     fn next_slot(&mut self) -> Option<u32> {
         if self.free.is_empty() {
             //: records are made as connections arrive, so a high limit costs nothing until it is used
@@ -925,6 +1092,7 @@ impl Inner {
 
 mod api;
 mod driver;
+mod native;
 mod stream;
 use crate::events::Event;
 use api::Transport;

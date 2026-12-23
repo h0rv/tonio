@@ -1,18 +1,18 @@
 //! The wait step of a loop turn and the completion handlers. Handlers take short borrows of
 //! the ring state and never hold one across a call into Python.
 use super::*;
-use raw::enter_raw;
+use raw::{enter_raw, submit_raw};
 
 /// Run `f` on the ring state. Only the driver calls this, and never from inside another
 /// `inner` call, so the borrow cannot fail.
-fn inner<R>(f: impl FnOnce(&mut Inner) -> R) -> R {
+pub(super) fn inner<R>(f: impl FnOnce(&mut Inner) -> R) -> R {
     RING.with(|cell| {
         let mut guard = cell.try_borrow_mut().expect("io_uring state borrowed twice");
         f(guard.as_mut().expect("io_uring state missing"))
     })
 }
 
-fn report(py: Python<'_>, err: PyErr) {
+pub(super) fn report(py: Python<'_>, err: PyErr) {
     inner(|r| r.stats.callback_errors += 1);
     err.print(py);
 }
@@ -57,7 +57,7 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
             r.arm_mio();
         }
         for k in 1..r.rings.len() {
-            if !r.rings[k].wake_armed {
+            if !r.rings[k].wake_armed && r.rings[k].efd >= 0 {
                 r.arm_wake(k);
             }
         }
@@ -93,6 +93,7 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
             || r.mio_pending
             || others
             || !r.starved.is_empty()
+            || !r.ready.is_empty()
             || overflowed;
         let limit = match (timeout, r.timeout()) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -151,6 +152,12 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
             r.sweep_idle();
         }
     });
+    //: these accepts finish inside the submit, so the drains below already see the connections
+    if inner(|r| r.cfg.count_waiting && r.accept_waiting()) {
+        for k in 0..inner(|r| r.rings.len()) {
+            submit_now(k);
+        }
+    }
     let budget = inner(|r| r.cfg.cqe_budget);
     drain(py, 0, budget);
     if lazy {
@@ -163,6 +170,12 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
         //: ring 0's completions may have raised a wakeup flag for another ring
         for k in 1..inner(|r| r.rings.len()) {
             drain(py, k, budget);
+        }
+    }
+    for n in 0..inner(|r| r.cfg.newest_first) {
+        let Some((cqe, ring, data, later)) = inner(|r| r.take_ready(n)) else { break };
+        for (cqe, data) in std::iter::once((cqe, data)).chain(later) {
+            recv_done(py, cqe, cqe.user_data as u32, (cqe.user_data >> 32) as u32 & 0xFF_FFFF, ring, data);
         }
     }
     inner(|r| {
@@ -220,9 +233,27 @@ fn enter_others() -> bool {
     any
 }
 
+/// Submit a ring's entries now. Their completions wait for a drain.
+fn submit_now(ring: usize) {
+    let todo = inner(|r| {
+        r.refill_from_backlog(ring);
+        let raw = &r.rings[ring].raw;
+        if raw.pending() == 0 {
+            return None;
+        }
+        raw.publish();
+        Some((raw.fd, raw.pending()))
+    });
+    if let Some((fd, n)) = todo {
+        //: entries the kernel refuses stay queued for the enter that ends the pass
+        let _ = submit_raw(fd, n);
+    }
+}
+
 /// Take up to `budget` completions of one ring and run their handlers.
 fn drain(py: Python<'_>, ring: usize, budget: usize) {
     let mut handled = 0usize;
+    let hold = inner(|r| r.cfg.newest_first > 0);
     let mut batch = [Cqe {
         user_data: 0,
         res: 0,
@@ -249,7 +280,11 @@ fn drain(py: Python<'_>, ring: usize, budget: usize) {
             break;
         }
         handled += n;
-        for cqe in &batch[..n] {
+        for (i, cqe) in batch[..n].iter().enumerate() {
+            inner(|r| r.prefetch(&batch[..n], i));
+            if hold && cqe.user_data >> 56 == T_RECV && inner(|r| r.keep(py, *cqe, ring)) {
+                continue;
+            }
             dispatch(py, *cqe, ring);
         }
         inner(|r| r.rings[ring].bufs.publish());
@@ -267,7 +302,7 @@ fn dispatch(py: Python<'_>, cqe: Cqe, ring: usize) {
     let slot = cqe.user_data as u32;
     let gn = (cqe.user_data >> 32) as u32 & 0xFF_FFFF;
     match op {
-        T_RECV => recv_done(py, cqe, slot, gn, ring),
+        T_RECV => recv_done(py, cqe, slot, gn, ring, None),
         T_SEND => send_done(cqe, slot, gn),
         T_ACCEPT => accept_done(py, cqe, slot, ring),
         T_CLOSE | T_SHUTDOWN | T_CANCEL => inner(|r| {
@@ -320,9 +355,9 @@ enum Step {
     Lost(i32),
 }
 
-fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize) {
+fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize, data: Option<Py<PyBytes>>) {
     let more = cqe.flags & CQE_F_MORE != 0;
-    let bid = (cqe.flags & CQE_F_BUFFER != 0).then_some((cqe.flags >> 16) as u16);
+    let bid = (data.is_none() && cqe.flags & CQE_F_BUFFER != 0).then_some((cqe.flags >> 16) as u16);
     let res = cqe.res;
     let step = inner(|r| {
         r.stats.cq_recv += 1;
@@ -342,6 +377,9 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize) {
         let paused = c.paused;
         let stream = c.stream;
         if res > 0 {
+            if data.is_some() {
+                return if live { Step::Data(std::ptr::null(), 0, 0) } else { Step::Skip };
+            }
             let Some(b) = bid else { return Step::Skip };
             if live {
                 return Step::Data(r.rings[ring].bufs.get(b, res as usize), res as usize, b);
@@ -382,9 +420,34 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize) {
     match step {
         Step::Skip => {}
         Step::Data(ptr, len, bid) => {
-            // SAFETY: the kernel filled len bytes and the buffer is not handed back yet.
-            let bytes = PyBytes::new(py, unsafe { std::slice::from_raw_parts(ptr, len) });
-            inner(|r| r.rings[ring].bufs.add(bid));
+            if let Some((http, busy)) = inner(|r| r.http_of(slot)) {
+                inner(|r| {
+                    if r.cfg.idle_timeout.is_some() {
+                        r.conns[slot as usize].idle_since = Some(r.now);
+                    }
+                });
+                let raw = match &data {
+                    Some(data) => data.bind(py).as_bytes(),
+                    // SAFETY: the kernel filled len bytes and the buffer is not handed back yet.
+                    None => unsafe { std::slice::from_raw_parts(ptr, len) },
+                };
+                let done = !busy && http.serve(py, raw, slot, gn);
+                if done || !native::adopt(py, &http, slot, gn) {
+                    if data.is_none() {
+                        inner(|r| r.rings[ring].bufs.add(bid));
+                    }
+                    return finish_recv(slot, gn, more, res);
+                }
+            }
+            let bytes = match data {
+                Some(data) => data.into_bound(py),
+                None => {
+                    // SAFETY: the kernel filled len bytes and the buffer is not handed back yet.
+                    let bytes = PyBytes::new(py, unsafe { std::slice::from_raw_parts(ptr, len) });
+                    inner(|r| r.rings[ring].bufs.add(bid));
+                    bytes
+                }
+            };
             let delivered = inner(|r| {
                 let now = r.now;
                 let idle = r.cfg.idle_timeout.is_some();
@@ -446,6 +509,12 @@ fn finish_recv(slot: u32, gn: u32, more: bool, res: i32) {
 
 /// Returns true if the protocol wants to keep the half-closed connection.
 fn eof_received(py: Python<'_>, slot: u32, gn: u32) -> bool {
+    //: a pending reply still goes out, and the protocol closes after it
+    if let Some((http, true)) = inner(|r| r.conn_live(slot, gn).then(|| r.http_of(slot)).flatten())
+        && !native::adopt(py, &http, slot, gn)
+    {
+        return true;
+    }
     let proto = inner(|r| r.conn_live(slot, gn).then(|| r.conns[slot as usize].proto.as_ref().map(|p| p.clone_ref(py))).flatten());
     let Some(proto) = proto else { return false };
     let Ok(method) = proto.bind(py).getattr("eof_received") else {
@@ -563,7 +632,7 @@ fn accept_done(py: Python<'_>, cqe: Cqe, li: u32, ring: usize) {
                 }
             }
         }
-        if !more {
+        if !more && !r.cfg.count_waiting {
             r.sync_accepts();
         }
         accepted
@@ -599,6 +668,7 @@ fn new_connection(py: Python<'_>, li: u32, fd: RawFd, ring: usize) {
         let target = match &r.listeners[li as usize].kind {
             Kind::Proto(f) => Target::Proto(f.clone_ref(py)),
             Kind::Stream(a) => Target::Stream(*a),
+            Kind::Http(i) => Target::Http(*i),
         };
         Some((slot, gn, target))
     });
@@ -624,31 +694,54 @@ fn new_connection(py: Python<'_>, li: u32, fd: RawFd, ring: usize) {
     let factory = match target {
         Target::Proto(f) => f,
         Target::Stream(a) => return new_stream(py, a, slot, gn),
+        Target::Http(i) => {
+            return inner(|r| {
+                let c = &mut r.conns[slot as usize];
+                c.data_to = DataTo::Http;
+                c.http = i;
+                r.arm_recv(slot);
+            });
+        }
     };
+    if attach(py, |t| factory.bind(py).call1((t,)), slot, gn) {
+        inner(|r| r.arm_recv(slot));
+    }
+}
+
+/// Make the transport and the protocol of a connection. On failure the connection is closed.
+pub(super) fn attach<'py>(
+    py: Python<'py>,
+    make: impl FnOnce(&Py<Transport>) -> PyResult<Bound<'py, PyAny>>,
+    slot: u32,
+    gn: u32,
+) -> bool {
     let transport = match Py::new(py, Transport { slot, gn }) {
         Ok(t) => t,
         Err(err) => {
             report(py, err);
             abandon(slot);
-            return;
+            return false;
         }
     };
     let proto = (|| {
-        let proto = factory.bind(py).call1((&transport,))?;
+        let proto = make(&transport)?;
         let data_fn = proto.getattr("data_received")?;
         Ok::<_, PyErr>((proto.unbind(), data_fn.unbind()))
     })();
     match proto {
-        Ok((proto, data_fn)) => inner(|r| {
-            let c = &mut r.conns[slot as usize];
-            c.proto = Some(proto);
-            c.data_fn = Some(data_fn);
-            c.transport = Some(transport);
-            r.arm_recv(slot);
-        }),
+        Ok((proto, data_fn)) => {
+            inner(|r| {
+                let c = &mut r.conns[slot as usize];
+                c.proto = Some(proto);
+                c.data_fn = Some(data_fn);
+                c.transport = Some(transport);
+            });
+            true
+        }
         Err(err) => {
             report(py, err);
             abandon(slot);
+            false
         }
     }
 }
@@ -656,6 +749,7 @@ fn new_connection(py: Python<'_>, li: u32, fd: RawFd, ring: usize) {
 enum Target {
     Proto(Py<PyAny>),
     Stream(usize),
+    Http(u8),
 }
 
 /// Hand a new connection to the coroutine that accepts streams.
@@ -695,6 +789,9 @@ fn new_stream(py: Python<'_>, acceptor: usize, slot: u32, gn: u32) {
 fn abandon(slot: u32) {
     inner(|r| {
         let c = &mut r.conns[slot as usize];
+        if c.sending || !c.q.is_empty() {
+            return r.lose(slot, None);
+        }
         c.lost_queued = true;
         c.lost_done = true;
         c.dead = true;
@@ -717,6 +814,11 @@ fn deliver_notes(py: Python<'_>) -> bool {
             if let Note::WakeRead | Note::WakeWrite = note {
                 wake(py, slot, gn, matches!(note, Note::WakeRead));
                 continue;
+            }
+            if let Note::PauseWriting = note
+                && let Some((http, _)) = inner(|r| r.conn_live(slot, gn).then(|| r.http_of(slot)).flatten())
+            {
+                native::adopt(py, &http, slot, gn);
             }
             let proto = inner(|r| r.conn_live(slot, gn).then(|| r.conns[slot as usize].proto.as_ref().map(|p| p.clone_ref(py))).flatten());
             if let Some(proto) = &proto {

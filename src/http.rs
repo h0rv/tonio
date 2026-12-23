@@ -79,13 +79,16 @@ pub struct Head {
     #[pyo3(get)]
     target: Py<PyBytes>,
     #[pyo3(get)]
-    minor_version: u8,
+    pub(crate) minor_version: u8,
     #[pyo3(get)]
-    keep_alive: bool,
+    pub(crate) keep_alive: bool,
     #[pyo3(get)]
-    content_length: Option<u64>,
+    pub(crate) content_length: Option<u64>,
     #[pyo3(get)]
-    size: usize,
+    pub(crate) size: usize,
+    // A transfer-encoding header was present. Only the io_uring driver asks.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) chunked: bool,
     #[pyo3(get)]
     headers: Py<PyTuple>,
     #[pyo3(get)]
@@ -172,6 +175,10 @@ impl HeadParser {
         let Some(data) = buf.as_bytes().get(start..) else {
             return Err(PyValueError::new_err("start is past the end of buf"));
         };
+        self.read_slice(py, data)
+    }
+
+    pub(crate) fn read_slice(&self, py: Python<'_>, data: &[u8]) -> PyResult<Option<Head>> {
         let mut storage = [const { MaybeUninit::<Header<'_>>::uninit() }; MAX_HEADERS];
         let mut request = Request::new(&mut []);
         let size = match request.parse_with_uninit_headers(data, &mut storage[..self.max_headers]) {
@@ -279,6 +286,7 @@ impl HeadParser {
             keep_alive: !close && (minor_version == 1 || keep),
             content_length,
             size,
+            chunked: transfer_coding,
             headers: values.unbind(),
             all_headers,
             query_at: target.iter().position(|&b| b == b'?'),

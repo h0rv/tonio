@@ -421,6 +421,33 @@ pub(super) fn enter_raw(fd: RawFd, to_submit: u32, min_complete: u32, timeout_ns
     Ok(())
 }
 
+/// How many connections wait to be accepted on a listening TCP socket.
+pub(super) fn waiting_on(fd: RawFd) -> io::Result<u32> {
+    const LISTEN: u8 = 10;
+    //: the first 32 bytes of struct tcp_info: eight bytes, then rto, ato, snd_mss, rcv_mss, unacked, sacked
+    let mut info = [0u32; 8];
+    let mut len = size_of_val(&info) as libc::socklen_t;
+    // SAFETY: the kernel writes at most len bytes into info.
+    let rc = unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_INFO, info.as_mut_ptr().cast(), &raw mut len) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info[0].to_ne_bytes()[0] != LISTEN {
+        return Err(io::Error::other("not a listening TCP socket"));
+    }
+    //: a listening socket reports the length of its accept queue as unacked
+    Ok(info[6])
+}
+
+/// Submit without waiting and without running deferred completion work.
+pub(super) fn submit_raw(fd: RawFd, to_submit: u32) -> io::Result<()> {
+    // SAFETY: no argument block is passed, and the published entries stay valid until they complete.
+    let rc = unsafe {
+        libc::syscall(libc::SYS_io_uring_enter, fd, to_submit, 0u32, 0u32, ptr::null::<libc::c_void>(), 0usize)
+    };
+    if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
 impl Drop for Raw {
     fn drop(&mut self) {
         // SAFETY: closing the ring descriptor cancels what remains. The mappings drop after.

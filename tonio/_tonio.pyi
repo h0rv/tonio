@@ -1,6 +1,6 @@
 import sys
 from socket import SocketType as _SocketType
-from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Sequence
 from typing import Any, Literal, Self, TypeVar
 
 _T = TypeVar('_T')
@@ -325,6 +325,10 @@ class UringAcceptor:
     def close(self) -> None: ...
     def queued(self) -> int: ...
 
+class HttpExchange:
+    def answer(self, reply: Iterable[bytes], close: bool) -> None: ...
+    def abort(self) -> None: ...
+
 class UringServer:
     def close(self) -> None: ...
     def pause(self) -> None: ...
@@ -363,8 +367,21 @@ class Uring:
         table_size: int | None = None,
         lazy_rings: bool = False,
         renew_after: int = 32768,
+        open_rings: bool = False,
+        newest_first: int = 0,
+        overdue: float = 8.0,
     ): ...
     def serve(self, sockets: Any, factory: Callable[[Transport], Any]) -> UringServer: ...
+    def serve_http(
+        self,
+        sockets: Any,
+        *,
+        parser: HeadParser,
+        handler: Callable[[Head, bytes], Any],
+        adopt: Callable[[Transport, bool], Any],
+        park: Callable[[HttpExchange, Any], Any],
+        expected: tuple[type[BaseException], ...],
+    ) -> UringServer: ...
     def listen(self, sockets: Any) -> UringAcceptor: ...
     def stats(self) -> dict[str, int]: ...
     def open_connections(self) -> int: ...

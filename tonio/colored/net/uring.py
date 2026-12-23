@@ -27,6 +27,10 @@ Callbacks use a protocol like asyncio's ``Protocol``::
 Optional protocol methods are ``eof_received`` (return true to stay open for writing),
 ``connection_lost``, ``pause_writing`` and ``resume_writing``. Every call must come from the
 runtime thread. Writes queue as ring entries and leave together at the end of the loop turn.
+
+``ring.serve_http`` answers whole HTTP/1.1 requests with one call to a handler and no object per
+connection. It makes a protocol only for a connection that needs more, such as a request that
+arrives in parts. `goroutines.serve_http` shows how to use it.
 """
 
 import errno
@@ -37,6 +41,7 @@ from collections.abc import Awaitable
 import tonio.colored as t
 
 from ..._tonio import (
+    HttpExchange as HttpExchange,
     Transport as Transport,
     Uring as Uring,
     UringAcceptor as UringAcceptor,
@@ -47,6 +52,7 @@ from ..._tonio import (
 
 
 __all__ = [
+    'HttpExchange',
     'Transport',
     'Uring',
     'UringAcceptor',
@@ -90,6 +96,8 @@ async def listen_sockets(port: int, *, host: str, listeners: int = 1) -> list[so
             # Accepted sockets inherit this on Linux. No call per connection.
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.listen(4096)
+            # Accepted sockets acknowledge a request together with its reply. listen() resets this, so it comes after.
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 0)
             socks.append(sock)
             if port == 0:
                 port = sock.getsockname()[1]
@@ -140,6 +148,7 @@ async def listen(
     wait_min: int = 1,
     wait_max: float | None = None,
     lazy_rings: bool = False,
+    open_rings: bool = False,
 ) -> list[UringListener]:
     """Create this thread's ring and listen on it. One listener serves every address of the host.
 
@@ -153,6 +162,9 @@ async def listen(
     With ``lazy_rings=True``, the loop enters each extra ring at most once per pass and skips idle rings.
     The loop checks for ready completions on every ring before it waits on the first ring.
     A completion that arrives during the wait may still need the next pass.
+
+    With ``open_rings=True`` every ring ``max_connections`` needs is opened now, not while serving. That takes
+    memory for rings that may stay empty.
 
     With ``direct=True`` accepted sockets are io_uring direct descriptors: they live in fixed-file tables
     of the rings, not in the process descriptor table, so ``max_connections`` may exceed ``RLIMIT_NOFILE``.
@@ -173,6 +185,7 @@ async def listen(
             wait_min=wait_min,
             wait_max=wait_max,
             lazy_rings=lazy_rings,
+            open_rings=open_rings,
         )
     except OSError as exc:
         raise RuntimeError(f'io_uring is not available here: {exc}') from exc
