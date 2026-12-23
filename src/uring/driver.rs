@@ -175,6 +175,7 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
                 r.arm_recv(slot);
             }
         }
+        r.renew_receives();
     });
     deliver_notes(py);
     drain_graveyard();
@@ -430,12 +431,12 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize) {
 }
 
 /// Re-arm a callback connection's receive and free the slot if this was its last entry.
-/// A stream is armed again only when a coroutine asks for more.
+/// A stream is armed again only when a coroutine asks for more, or still waits after a cancelled receive.
 fn finish_recv(slot: u32, gn: u32, more: bool, res: i32) {
     inner(|r| {
         if r.conn_live(slot, gn) {
             let stream = r.conns[slot as usize].stream;
-            if !stream && !more && (res > 0 || res == -libc::ECANCELED) {
+            if !more && (res == -libc::ECANCELED || !stream && res > 0) {
                 r.arm_recv(slot);
             }
             r.maybe_free(slot);

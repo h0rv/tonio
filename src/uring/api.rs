@@ -124,16 +124,7 @@ impl Transport {
             c.paused = true;
             //: a multishot receive keeps producing data, so it has to be cancelled
             if multishot && c.recv_armed && !c.cancel_sent {
-                c.cancel_sent = true;
-                c.inflight += 1;
-                let (gn, slot) = (c.gn, self.slot);
-                r.sqe(Sqe {
-                    opcode: OP_ASYNC_CANCEL,
-                    fd: -1,
-                    addr: tag(T_RECV, gn, slot),
-                    user_data: tag(T_CANCEL, gn, slot),
-                    ..Default::default()
-                });
+                r.cancel_recv(self.slot);
             }
         })
     }
@@ -193,7 +184,7 @@ impl Uring {
         entries = 4096, cq_entries = 65536, buffers = 4096, buffer_size = 1024, multishot = false,
         defer_taskrun = true, max_connections = 60_000, accept_depth = 64, headroom = 2048, resume_gap = None,
         high_water = 262_144, low_water = 65_536, cqe_budget = 4096, wait_min = 1, wait_max = None, idle_timeout = None,
-        direct = false, table_size = None, lazy_rings = false
+        direct = false, table_size = None, lazy_rings = false, renew_after = 16_384
     ))]
     fn new(
         py: Python<'_>,
@@ -216,6 +207,7 @@ impl Uring {
         direct: bool,
         table_size: Option<u32>,
         lazy_rings: bool,
+        renew_after: u32,
     ) -> PyResult<Self> {
         if active() {
             return Err(PyRuntimeError::new_err("this thread already has an io_uring transport"));
@@ -296,6 +288,7 @@ impl Uring {
                 Some(_) => return Err(PyValueError::new_err("wait_max must be a positive number of seconds")),
             },
             idle_timeout,
+            renew_after,
             direct,
             slots,
             max_rings: nrings,
@@ -322,6 +315,9 @@ impl Uring {
             acceptors: Vec::new(),
             now: Instant::now(),
             sweep_at: idle_timeout.map(|t| Instant::now() + (t / 4).clamp(Duration::from_millis(5), Duration::from_secs(5))),
+            released: 0,
+            epoch: 0,
+            renew_at: None,
             stats: Stats::default(),
         });
         inner.arm_mio();
@@ -454,6 +450,7 @@ fn collect_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
         d.set_item("cq_recv", s.cq_recv)?;
         d.set_item("cq_send", s.cq_send)?;
         d.set_item("cq_other", s.cq_other)?;
+        d.set_item("renewed", s.renewed)?;
         d.set_item("accepted", s.accepted)?;
         d.set_item("rejected", s.rejected)?;
         d.set_item("closed", s.closed)?;

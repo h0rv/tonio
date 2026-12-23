@@ -1543,8 +1543,9 @@ def test_direct_spreads_over_rings_lowest_first_and_takes_no_process_descriptors
     base, during, peak, done = run(main)
     assert peak['rings'] == 3 and peak['table_slots'] == 3 * 64
     assert peak['open'] == n and peak['table_used'] == n
-    #: the accepted sockets took no process descriptor: the count only grew by the client ends
-    assert during == base
+    #: the accepted sockets took no process descriptor: the count only grew by the client ends and by two for
+    #  each ring that opened while serving, the ring and its eventfd
+    assert during == base + 2 * (peak['rings'] - 1)
     assert done['table_used'] == 0 and done['rejected'] == 0 and done['callback_errors'] == 0
     assert done['accepted'] == n and done['closed'] == n
     assert fds() == before
@@ -1754,7 +1755,8 @@ def test_direct_default_table_follows_the_soft_descriptor_limit():
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
     stats = run(main)
-    assert stats['rings'] == 2 and stats['table_slots'] == 2 * 4096
+    #: the second ring opens only when connections need it
+    assert stats['rings'] == 1 and stats['table_slots'] == 4096
 
 
 def test_direct_a_connection_on_a_later_ring_wakes_a_sleeping_loop():
@@ -1781,7 +1783,7 @@ def test_direct_a_connection_on_a_later_ring_wakes_a_sleeping_loop():
         return stats
 
     stats = run(main)
-    assert stats['rings'] == 3 and answered and answered[0] < 0.25
+    assert stats['rings'] == 2 and answered and answered[0] < 0.25
 
 
 def test_accept_out_of_descriptors_probes_with_one_accept_and_recovers_when_descriptors_return():
@@ -1812,3 +1814,160 @@ def test_accept_out_of_descriptors_probes_with_one_accept_and_recovers_when_desc
     assert starved['accept_errors'] <= 8 + 25
     assert line.strip() == f'ECHOED {n}'
     assert end['rejected'] == 0
+
+
+# ---------------------------------------------------------------------------------------
+# Renewed receives. On Linux 6.8 one armed receive keeps every connection closed after it in memory.
+# ---------------------------------------------------------------------------------------
+
+
+def tcp_sockets() -> int:
+    """TCP sockets the kernel holds memory for, closed ones included."""
+    with open('/proc/net/sockstat') as f:
+        words = next(line for line in f if line.startswith('TCP:')).split()
+    return int(words[words.index('alloc') + 1])
+
+
+@pytest.mark.parametrize('multishot', [False, True])
+@pytest.mark.parametrize('kind', ['callback', 'stream'])
+def test_closed_connections_leave_memory_while_others_stay_idle(kind, multishot):
+    silent, rounds, after = 60, 6000, 500
+
+    def churn(port):
+        idle = [socket.create_connection((HOST, port)) for _ in range(silent)]
+        for i, c in enumerate(idle):
+            c.sendall(b'first%d' % i)
+            assert recv_exact(c, len(b'first%d' % i)) == b'first%d' % i
+        before = tcp_sockets()
+        for _ in range(rounds):
+            with socket.create_connection((HOST, port)) as c:
+                #: a reset leaves no closed connection behind on the client's side
+                c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+                c.sendall(b'x')
+                assert recv_exact(c, 1) == b'x'
+        time.sleep(1)
+        grown = tcp_sockets() - before
+        for i, c in enumerate(idle):
+            c.sendall(b'again%d' % i)
+            assert recv_exact(c, len(b'again%d' % i)) == b'again%d' % i
+            c.close()
+        return grown
+
+    async def main():
+        #: a table this small puts the silent connections on several rings
+        ring = Uring(
+            direct=True,
+            table_size=32,
+            max_connections=100,
+            headroom=16,
+            accept_depth=8,
+            multishot=multishot,
+            renew_after=after,
+        )
+        if kind == 'stream':
+            server = await Served(ring, echo_handler).start()
+            grown = await t.spawn_blocking(churn, server.port)
+        else:
+            sock, port = await serve_echo(ring, Echo)
+            grown = await t.spawn_blocking(churn, port)
+        stats = ring.stats()
+        if kind == 'stream':
+            await server.stop()
+        else:
+            ring.close()
+            sock.close()
+        return grown, stats
+
+    grown, stats = run(main)
+    assert stats['rings'] > 1 and stats['renewed'] >= silent * (rounds // after - 2), stats
+    assert stats['rejected'] == 0 and stats['callback_errors'] == 0
+    assert grown < 3 * after, grown
+
+
+def test_receives_are_not_renewed_without_closes_or_with_zero():
+    def churn(port):
+        with socket.create_connection((HOST, port)) as idle:
+            idle.sendall(b'x')
+            assert recv_exact(idle, 1) == b'x'
+            for _ in range(300):
+                with socket.create_connection((HOST, port)) as c:
+                    c.sendall(b'x')
+                    assert recv_exact(c, 1) == b'x'
+
+    async def main():
+        out = []
+        for after in (0, 1000, 100):
+            ring = Uring(
+                direct=True,
+                table_size=32,
+                max_connections=40,
+                headroom=16,
+                accept_depth=8,
+                multishot=True,
+                renew_after=after,
+            )
+            sock, port = await serve_echo(ring, Echo)
+            await t.spawn_blocking(churn, port)
+            out.append(ring.stats()['renewed'])
+            ring.close()
+            sock.close()
+        return out
+
+    never, few, often = run(main)
+    assert never == 0 and few == 0 and often > 0
+
+
+def test_pause_reading_stops_a_multishot_receive_on_every_ring():
+    seen: dict[bytes, list[bytes]] = {}
+    transports = {}
+
+    class Pausing:
+        def __init__(self, tr):
+            self.tr = tr
+            self.name = b''
+
+        def data_received(self, data):
+            if not self.name:
+                self.name = data
+                seen[data] = []
+                transports[data] = self.tr
+                self.tr.pause_reading()
+                self.tr.write(b'k')
+            else:
+                seen[self.name].append(data)
+
+        def connection_lost(self, exc):
+            pass
+
+    clients = []
+
+    def connect(port):
+        for i in range(60):
+            c = socket.create_connection((HOST, port))
+            clients.append(c)
+            c.sendall(b'%03d' % i)
+            assert recv_exact(c, 1) == b'k'
+        time.sleep(0.2)
+        for c in clients:
+            c.sendall(b'later')
+        time.sleep(0.3)
+
+    async def main():
+        ring = Uring(direct=True, table_size=32, max_connections=100, headroom=16, accept_depth=8, multishot=True)
+        sock, port = await serve_echo(ring, Pausing)
+        await t.spawn_blocking(connect, port)
+        while_paused = [name for name, data in seen.items() if data]
+        for tr in transports.values():
+            tr.resume_reading()
+        await t.sleep(0.3)
+        stats = ring.stats()
+        ring.close()
+        sock.close()
+        for c in clients:
+            c.close()
+        return while_paused, stats
+
+    while_paused, stats = run(main)
+    assert stats['rings'] > 1
+    assert while_paused == []
+    assert len(seen) == 60 and all(b''.join(data) == b'later' for data in seen.values())

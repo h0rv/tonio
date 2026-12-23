@@ -68,6 +68,9 @@ const MAX_RINGS: u32 = 16;
 const RETRY_ACCEPT_AFTER: Duration = Duration::from_millis(50);
 const RETRY_RING_AFTER: Duration = Duration::from_secs(1);
 const SLOT_CHUNK: u32 = 1024;
+//: receives renewed, and connection records looked at, in one pass
+const RENEW_BATCH: usize = 128;
+const RENEW_SCAN: usize = 4096;
 
 #[inline]
 fn tag(op: u64, gn: u32, slot: u32) -> u64 {
@@ -98,6 +101,11 @@ struct Config {
     //: rings after the first are entered once per pass, only when they have entries to submit or
     //  deferred work (the kernel flags it), and never make the pass skip its wait
     lazy_rings: bool,
+    //: On Linux 6.8 (but not 7.0) an entry on a direct descriptor keeps every descriptor closed after it was
+    //  submitted in memory, about 4 KB each, until the entry completes. A receive can last as long as its
+    //  connection, so after this many closes the receives armed before them are cancelled and armed again.
+    //  Zero never renews.
+    renew_after: u32,
     ring: RingOptions,
 }
 
@@ -136,6 +144,7 @@ struct Stats {
     mio_wakes: u64,
     callback_errors: u64,
     idle_closed: u64,
+    renewed: u64,
     streams_accepted: u64,
 }
 
@@ -177,6 +186,8 @@ struct Conn {
     //: kernel entries that have not completed yet
     inflight: u16,
     recv_armed: bool,
+    //: the value of `Inner::epoch` when the receive was armed
+    epoch: u32,
     cancel_sent: bool,
     paused: bool,
     eof: bool,
@@ -323,6 +334,12 @@ struct Inner {
     //: the time at the end of the last wait, kept only with an idle timeout
     now: Instant,
     sweep_at: Option<Instant>,
+    //: direct descriptors closed since the last renewal of receives began
+    released: u32,
+    //: counts the renewals
+    epoch: u32,
+    //: the next connection record that the renewal under way looks at
+    renew_at: Option<usize>,
     stats: Stats,
 }
 
@@ -456,6 +473,7 @@ impl Inner {
             return;
         }
         c.recv_armed = true;
+        c.epoch = self.epoch;
         c.inflight += 1;
         let ring = c.ring as usize;
         let e = Sqe {
@@ -673,7 +691,53 @@ impl Inner {
     fn release_slot(&mut self, ring: usize) {
         let r = &mut self.rings[ring];
         r.used = r.used.saturating_sub(1);
+        self.released = self.released.saturating_add(1);
         self.sync_accepts();
+    }
+
+    /// Cancel a batch of the receives that were armed before many descriptors closed. The cancelled receive
+    /// completes with ECANCELED and is armed again there. Bytes that arrive in between stay in the socket.
+    fn renew_receives(&mut self) {
+        let from = match self.renew_at {
+            Some(at) => at,
+            None if self.cfg.renew_after > 0 && self.released >= self.cfg.renew_after => {
+                self.released = 0;
+                self.epoch = self.epoch.wrapping_add(1);
+                0
+            }
+            None => return,
+        };
+        let end = self.conns.len().min(from + RENEW_SCAN);
+        let mut at = from;
+        let mut left = RENEW_BATCH;
+        while at < end && left > 0 {
+            let c = &self.conns[at];
+            if c.used && c.recv_armed && !c.cancel_sent && !c.closing && !c.dead && c.epoch != self.epoch {
+                self.cancel_recv(at as u32);
+                self.stats.renewed += 1;
+                left -= 1;
+            }
+            at += 1;
+        }
+        self.renew_at = (at < self.conns.len()).then_some(at);
+    }
+
+    /// Cancel the armed receive, on the ring that holds it.
+    fn cancel_recv(&mut self, slot: u32) {
+        let c = &mut self.conns[slot as usize];
+        c.cancel_sent = true;
+        c.inflight += 1;
+        let (gn, ring) = (c.gn, c.ring as usize);
+        self.push_group(
+            ring,
+            &[Sqe {
+                opcode: OP_ASYNC_CANCEL,
+                fd: -1,
+                addr: tag(T_RECV, gn, slot),
+                user_data: tag(T_CANCEL, gn, slot),
+                ..Default::default()
+            }],
+        );
     }
 
     /// Ask ring 0 to tell us when ring `k` has deferred work, through the ring's eventfd.
